@@ -1,6 +1,8 @@
 package com.fredoseep;
 
 import com.fredoseep.excutor.PathExecutor;
+import com.fredoseep.testing.combat.ThreatNavigationExperiment;
+import com.fredoseep.combat.ProjectileFusion;
 import com.fredoseep.motion.MotionCoordinator;
 import com.fredoseep.motion.sim.FusionRuntime;
 import com.fredoseep.motion.sim.GroundMotionExperiments;
@@ -14,6 +16,7 @@ import com.fredoseep.testing.CreativeWorldTestRunner;
 import net.minecraft.client.MinecraftClient;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import com.fredoseep.render.PathRenderer;
+import com.fredoseep.render.ProjectilePathRenderer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 
@@ -26,6 +29,7 @@ public class FredoBotClient implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(CreativeWorldTestRunner::tick);
         ClientTickEvents.END_CLIENT_TICK.register(TreasureLootValidation::pump);
         ClientTickEvents.END_CLIENT_TICK.register(GlobalStateLogger::tick);
+        ClientTickEvents.END_CLIENT_TICK.register(ProjectileFusion::tick);
         HudRenderCallback.EVENT.register((matrices,tickDelta) -> {
             MinecraftClient client=MinecraftClient.getInstance();
             EarlyResetPreflight.pump(client);
@@ -44,6 +48,13 @@ public class FredoBotClient implements ClientModInitializer {
                 }
                 for(String line:CreativeWorldTestRunner.hudLines()) {
                     client.textRenderer.drawWithShadow(matrices,client.textRenderer.trimToWidth(line,width),x,y,0x55FFFF);
+                    y+=12;
+                }
+                String threatStatus=ThreatNavigationExperiment.hudStatus();
+                if(threatStatus!=null){client.textRenderer.drawWithShadow(matrices,client.textRenderer.trimToWidth(threatStatus,width),x,y,0xFFFF55);y+=12;}
+                String projectileStatus=ProjectilePathRenderer.hudStatus(client);
+                if(projectileStatus!=null){
+                    client.textRenderer.drawWithShadow(matrices,client.textRenderer.trimToWidth(projectileStatus,width),x,y,0xFFFF55);
                     y+=12;
                 }
                 String motionStatus=GroundMotionExperiments.pending()?GroundMotionExperiments.hudStatus():MotionCoordinator.hudStatus();

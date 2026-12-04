@@ -62,6 +62,16 @@ public final class GroundAgent extends ClientPlayerEntity implements GroundRoute
         ((MotionEntityAccess)(Object)this).fredobot$setMovementMultiplier(((MotionEntityAccess)source).fredobot$getMovementMultiplier());
         ((MotionPlayerAccess)(Object)this).fredobot$setFlightWindow(((MotionPlayerAccess)source).fredobot$getFlightWindow());
     }
+    /** Analog world-space movement for detached combat rollouts only. */
+    public MotionState stepCombatInput(double x,double z){
+        if(!combatPrediction)throw new IllegalStateException("Combat input requires combat prediction agent");
+        if(!Double.isFinite(x) || !Double.isFinite(z))throw new IllegalArgumentException("Invalid combat input");
+        double strength=Math.min(1,Math.hypot(x,z));
+        setSprinting(false);((MotionClientAccess)(Object)this).fredobot$setSprintWindow(0);
+        planned.setMovementScale((float)strength);
+        try{return step(new MotionInput(strength>0,false,false,false,false,false,false,(float)Math.toDegrees(Math.atan2(-x,z)),0));}
+        finally{planned.setMovementScale(1);}
+    }
     @Override public GroundAgent copy(){return new GroundAgent(client,this);}
     @Override public MotionState state(){return MotionCoordinator.capture(this);}
     @Override public float lookYaw(){return yaw;}

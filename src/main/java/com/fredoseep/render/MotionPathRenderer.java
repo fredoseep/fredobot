@@ -79,7 +79,7 @@ public final class MotionPathRenderer {
     private static void line(BufferBuilder b,Matrix4f m,Vec3d eye,double x,double y,double z,double xx,double yy,double zz,float r,float g,float blue,float alpha){
         vertex(b,m,eye,x,y,z,r,g,blue,alpha);vertex(b,m,eye,xx,yy,zz,r,g,blue,alpha);
     }
-    private static void box(BufferBuilder b,Matrix4f m,Vec3d eye,double x,double y,double z,double w,double h,double d,float r,float g,float blue,float alpha){
+    static void box(BufferBuilder b,Matrix4f m,Vec3d eye,double x,double y,double z,double w,double h,double d,float r,float g,float blue,float alpha){
         for(int a=0;a<2;a++)for(int c=0;c<2;c++){
             line(b,m,eye,x,y+a*h,z+c*d,x+w,y+a*h,z+c*d,r,g,blue,alpha);
             line(b,m,eye,x+a*w,y,z+c*d,x+a*w,y+h,z+c*d,r,g,blue,alpha);

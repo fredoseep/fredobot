@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /** Controlled tactical experiments, separate from live bot defense. */
 public final class TacticalKnockbackScenario implements CreativeWorldScenario {
@@ -51,14 +52,17 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
                             double tx,double ty,double tz,float health,boolean noAI,boolean targeting,boolean bow,boolean overlap,List<Double> playerBox,List<Double> targetBox) {}
     private static final class EscapeInput extends Input {
         final ClientPlayerEntity player;boolean escape;int validUntil;double dx,dz=1;ContactFollowServo servo;ContactJumpFollow jumper;boolean headroom;final List<Map<String,Object>> jumpInputs=new ArrayList<>();
-        ArrowEvasionExperiment evasion;MinecraftClient context;double targetX,targetZ;java.util.function.Consumer<Map<String,Object>> evasionLog;
+        ArrowEvasionExperiment evasion;ArrowBlockGuard blockGuard;Consumer<Map<String,Object>> guardLog;MinecraftClient context;double targetX,targetZ;Consumer<Map<String,Object>> evasionLog;
         EscapeInput(ClientPlayerEntity p){player=p;}
         @Override public void tick(boolean slow){
-            ArrowEvasionExperiment.Control evade=evasion!=null && escape && player.age<=validUntil?evasion.update(context,targetX,targetZ,evasionLog):null;
-            if(evade!=null){dx=evade.x();dz=evade.z();}
-            if(evade==null && servo!=null && escape && player.age<=validUntil){
+            if(servo!=null && escape && player.age<=validUntil){
                 ContactFollowServo.Command command=servo.command(player.age,player.getX(),player.getZ(),player.getVelocity().x,player.getVelocity().z,player.isOnGround());dx=command.x();dz=command.z();
+                if(evasion!=null)evasion.observePursuit(dx,dz);
             }
+            ArrowEvasionExperiment.Control guard=blockGuard!=null && escape && player.age<=validUntil?blockGuard.update(context,targetX,targetZ,guardLog):null;
+            ArrowEvasionExperiment.Control evade=(guard==null || blockGuard.bypassing()) && evasion!=null && escape && player.age<=validUntil?evasion.update(context,targetX,targetZ,evasionLog):null;
+            if(guard!=null && (!blockGuard.bypassing() || evade==null))evade=guard;
+            if(evade!=null){dx=evade.x();dz=evade.z();}
             double move=escape && player.age<=validUntil?1:0,yaw=Math.toRadians(player.yaw);
             movementForward=(float)(move*(-dx*Math.sin(yaw)+dz*Math.cos(yaw)));movementSideways=(float)(move*(dx*Math.cos(yaw)+dz*Math.sin(yaw)));
             pressingForward=movementForward>.01;pressingBack=movementForward<-.01;
@@ -70,6 +74,7 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
         }
     }
     private final List<Trial> trials;
+    private final boolean bowExperiment,blockExperiment;
     private final boolean rangedExperiment,overlapExperiment,trackingExperiment,impulseExperiment,robustnessExperiment,jumpExperiment,projectileExperiment;
     public TacticalKnockbackScenario(){this(false);}
     private TacticalKnockbackScenario(boolean rangedExperiment){this(rangedExperiment,false);}
@@ -78,7 +83,9 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
     private TacticalKnockbackScenario(boolean rangedExperiment,boolean overlapExperiment,boolean trackingExperiment,boolean impulseExperiment){this(rangedExperiment,overlapExperiment,trackingExperiment,impulseExperiment,false);}
     private TacticalKnockbackScenario(boolean rangedExperiment,boolean overlapExperiment,boolean trackingExperiment,boolean impulseExperiment,boolean robustnessExperiment){this(rangedExperiment,overlapExperiment,trackingExperiment,impulseExperiment,robustnessExperiment,false);}
     private TacticalKnockbackScenario(boolean rangedExperiment,boolean overlapExperiment,boolean trackingExperiment,boolean impulseExperiment,boolean robustnessExperiment,boolean jumpExperiment){this(rangedExperiment,overlapExperiment,trackingExperiment,impulseExperiment,robustnessExperiment,jumpExperiment,false);}
-    private TacticalKnockbackScenario(boolean rangedExperiment,boolean overlapExperiment,boolean trackingExperiment,boolean impulseExperiment,boolean robustnessExperiment,boolean jumpExperiment,boolean projectileExperiment){this.rangedExperiment=rangedExperiment;this.overlapExperiment=overlapExperiment;this.trackingExperiment=trackingExperiment;this.impulseExperiment=impulseExperiment;this.robustnessExperiment=robustnessExperiment;this.jumpExperiment=jumpExperiment;this.projectileExperiment=projectileExperiment;trials=projectileExperiment?projectileTrials():jumpExperiment?jumpTrials():robustnessExperiment?robustnessTrials():impulseExperiment?impulseTrials():trackingExperiment?trackingTrials():overlapExperiment?overlapTrials():rangedExperiment?rangedTrials():trials();}
+    private TacticalKnockbackScenario(boolean rangedExperiment,boolean overlapExperiment,boolean trackingExperiment,boolean impulseExperiment,boolean robustnessExperiment,boolean jumpExperiment,boolean projectileExperiment){this(rangedExperiment,overlapExperiment,trackingExperiment,impulseExperiment,robustnessExperiment,jumpExperiment,projectileExperiment,false);}
+    private TacticalKnockbackScenario(boolean rangedExperiment,boolean overlapExperiment,boolean trackingExperiment,boolean impulseExperiment,boolean robustnessExperiment,boolean jumpExperiment,boolean projectileExperiment,boolean bowExperiment){this(rangedExperiment,overlapExperiment,trackingExperiment,impulseExperiment,robustnessExperiment,jumpExperiment,projectileExperiment,bowExperiment,false);}
+    private TacticalKnockbackScenario(boolean rangedExperiment,boolean overlapExperiment,boolean trackingExperiment,boolean impulseExperiment,boolean robustnessExperiment,boolean jumpExperiment,boolean projectileExperiment,boolean bowExperiment,boolean blockExperiment){this.blockExperiment=blockExperiment;this.bowExperiment=bowExperiment;this.rangedExperiment=rangedExperiment;this.overlapExperiment=overlapExperiment;this.trackingExperiment=trackingExperiment;this.impulseExperiment=impulseExperiment;this.robustnessExperiment=robustnessExperiment;this.jumpExperiment=jumpExperiment;this.projectileExperiment=projectileExperiment;trials=blockExperiment?blockTrials():bowExperiment?firstArrowTrials():projectileExperiment?projectileTrials():jumpExperiment?jumpTrials():robustnessExperiment?robustnessTrials():impulseExperiment?impulseTrials():trackingExperiment?trackingTrials():overlapExperiment?overlapTrials():rangedExperiment?rangedTrials():trials();}
     public static TacticalKnockbackScenario projectileEvasion(){return new TacticalKnockbackScenario(true,true,true,true,true,true,true);}
     public static List<Trial> projectileTrials(){
         List<Trial> out=new ArrayList<>();
@@ -87,7 +94,24 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
                 out.add(new Trial("skeleton",predict?"EVASION_CONTACT":"IMPULSE_CONTACT",repeat,true,true,true,true,layout,ContactJumpFollow.Mode.IMMEDIATE));
         out.add(new Trial("skeleton","PULL",0,false,true,false,false));return List.copyOf(out);
     }
-    private boolean evasionControl(){return trial().tactic().equals("EVASION_CONTACT");}
+    private static final List<String> FIRST_ARROW_LAYOUTS=List.of("near","diagonal","wall","range6","range7","far");
+    public static List<Trial> firstArrowTrials(){
+        List<Trial> out=new ArrayList<>();
+        for(int repeat=1;repeat<=3;repeat++)for(String layout:FIRST_ARROW_LAYOUTS)
+            for(boolean advance:repeat%2==1?new boolean[]{false,true}:new boolean[]{true,false})
+                out.add(new Trial("skeleton",advance?"FIRST_ARROW_CONTACT":"EVASION_CONTACT",repeat,true,true,true,true,layout,ContactJumpFollow.Mode.IMMEDIATE));
+        out.add(new Trial("skeleton","PULL",0,false,true,false,false));return List.copyOf(out);
+    }
+    public static TacticalKnockbackScenario bowEvasion(){
+        return new TacticalKnockbackScenario(true,true,true,true,true,true,true,true);
+    }
+    public static TacticalKnockbackScenario blockGuard(){return new TacticalKnockbackScenario(true,true,true,true,true,true,true,false,true);}
+    public static List<Trial> blockTrials(){
+        return firstArrowTrials().stream().map(t->t.tactic().equals("FIRST_ARROW_CONTACT")?new Trial(t.group(),"BLOCK_GUARD",t.repeat(),t.attack(),t.chase(),t.contact(),t.servo(),t.layout(),t.jumpMode()):t).toList();
+    }
+    private boolean blockControl(){return blockExperiment && trial().tactic().equals("BLOCK_GUARD");}
+    private boolean anticipatoryControl(){return bowExperiment && trial().tactic().equals("FIRST_ARROW_CONTACT");}
+    private boolean evasionControl(){return trial().tactic().equals("EVASION_CONTACT") || anticipatoryControl() || blockControl();}
     public static TacticalKnockbackScenario contactJump(){return new TacticalKnockbackScenario(true,true,true,true,true,true);}
     public static List<Trial> jumpTrials(){
         List<Trial> out=new ArrayList<>();
@@ -105,7 +129,7 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
         out.add(new Trial("skeleton","PULL",0,false,true,false,false));return List.copyOf(out);
     }
     private double spawnX(){return switch(trial().layout()){case "diagonal"->3.5;case "wall"->2.5;default->.5;};}
-    private double spawnZ(){return switch(trial().layout()){case "near"->2.5;case "far"->8.5;case "diagonal"->4.5;default->trial().ranged()?5.0:6.5;};}
+    private double spawnZ(){return switch(trial().layout()){case "near"->2.5;case "far"->8.5;case "range6"->6.5;case "range7"->7.5;case "diagonal"->4.5;default->trial().ranged()?5.0:6.5;};}
     public static TacticalKnockbackScenario contactImpulse(){return new TacticalKnockbackScenario(true,true,true,true);}
     public static List<Trial> impulseTrials(){
         List<Trial> out=new ArrayList<>();
@@ -114,7 +138,7 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
         out.add(new Trial("skeleton","PULL",0,false,true,false,false));return List.copyOf(out);
     }
     private boolean impulseControl(){return trial().tactic().equals("IMPULSE_CONTACT") || evasionControl();}
-    private String controller(){return evasionControl()?"evasion":impulseControl()?"impulse":trial().servo()?"servo":trial().contact()?"legacy":"gap";}
+    private String controller(){return blockControl()?"block_guard":anticipatoryControl()?"advance":evasionControl()?"evasion":impulseControl()?"impulse":trial().servo()?"servo":trial().contact()?"legacy":"gap";}
     public static TacticalKnockbackScenario contactTracking(){return new TacticalKnockbackScenario(true,true,true);}
     public static List<Trial> trackingTrials(){
         List<Trial> out=new ArrayList<>();
@@ -131,6 +155,8 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
     }
     private RangedArrowProbe arrowProbe;
     private ClientArrowTimingProbe clientArrowClock;
+    private boolean lastBowUsing;
+    private int lastBowLogAge=-100;
     private List<Map<String,Object>> arrowShots=List.of();
     private Snapshot previousExposure;
     private CreativeTestContext exposureContext;
@@ -164,8 +190,8 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
     private double damage,minimum=1000;
     private boolean pending,confirmed;
     private Trial trial(){return trials.get(index);}
-    @Override public String name(){return projectileExperiment?"projectile_evasion":jumpExperiment?"contact_jump":robustnessExperiment?"contact_robustness":impulseExperiment?"contact_impulse":trackingExperiment?"contact_tracking":overlapExperiment?"ranged_contact":rangedExperiment?"ranged_pursuit":"tactical_knockback";}
-    private void enter(CreativeTestContext c,Phase next){phase=next;age=c.client.player.age;c.phase((projectileExperiment?"PROJECTILE EVASION ":jumpExperiment?"CONTACT JUMP ":robustnessExperiment?"CONTACT ROBUSTNESS ":impulseExperiment?"CONTACT IMPULSE ":trackingExperiment?"CONTACT TRACKING ":overlapExperiment?"RANGED CONTACT ":rangedExperiment?"RANGED PURSUIT ":"TACTICAL KB ")+(index+1)+"/"+trials.size()+" "+trial().group()+" "+trial().tactic()+" "+trial().layout()+" "+trial().jumpMode()+" "+next);}
+    @Override public String name(){return blockExperiment?"block_guard":bowExperiment?"bow_evasion":projectileExperiment?"projectile_evasion":jumpExperiment?"contact_jump":robustnessExperiment?"contact_robustness":impulseExperiment?"contact_impulse":trackingExperiment?"contact_tracking":overlapExperiment?"ranged_contact":rangedExperiment?"ranged_pursuit":"tactical_knockback";}
+    private void enter(CreativeTestContext c,Phase next){phase=next;age=c.client.player.age;c.phase((blockExperiment?"BLOCK GUARD ":bowExperiment?"FIRST ARROW APPROACH ":projectileExperiment?"PROJECTILE EVASION ":jumpExperiment?"CONTACT JUMP ":robustnessExperiment?"CONTACT ROBUSTNESS ":impulseExperiment?"CONTACT IMPULSE ":trackingExperiment?"CONTACT TRACKING ":overlapExperiment?"RANGED CONTACT ":rangedExperiment?"RANGED PURSUIT ":"TACTICAL KB ")+(index+1)+"/"+trials.size()+" "+trial().group()+" "+trial().tactic()+" "+trial().layout()+" "+trial().jumpMode()+" "+next);}
     private void fail(CreativeTestContext c,String reason){c.complete(TestBatch.Outcome.ERROR,reason,Map.of("case",index+1,"phase",phase==null?"START":phase.name(),"completed",results.size()));}
     @Override public void start(CreativeTestContext c){
         exposureContext=c;
@@ -185,7 +211,8 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
                 "repeatPull","nonlethal followup above .8 horizontal distance also uses sprint-flag reverse; closer or killable target uses ordinary hit",
                 "contactBand","stop .15 / resume .4 horizontal distance, no teleport or collision changes",
                 "measurement","actual server AABB overlap and health loss; read-only arrow spawn probe records overlap at emission; two no-attack controls"));
-        if(projectileExperiment)c.event("projectile_evasion_plan",Map.of("cases",trials.size(),"comparison","immediate follow-jump vs same pursuit plus observed-arrow evasion","player","GroundAgent vanilla tickMovement; candidate paths 12 ticks, execute 2 then renew","arrow","dry-air position then .99 velocity drag and .05 gravity; block raycast; relative swept-body slab test with .3 conservative padding","scope","client observations only; no bow timing or unknown future arrows; dynamic mob pushing is omitted and errors measured; unsupported rollouts fall back visibly"));
+        if(blockExperiment)c.event("block_guard_plan",Map.of("cases",trials.size(),"comparison","v143 actual-arrow evasion vs prepared cover and actual-arrow top placement; 2 cobblestone blocks max; no block commands during combat","confirmation","server BlockUpdate packet after request + matching client block; native arrow embedded at cover; no success inferred from local prediction","limits","flat arena only, preparation pauses approach; placement ack and impact deadlines; automatic two-corner bypass; tests do not prove unavoidable hits"));
+        if(projectileExperiment)c.event("projectile_evasion_plan",Map.of("cases",trials.size(),"comparison",bowExperiment?"v143 pursuit vs initial-distance-latched forward evasion until first arrow clears":"immediate follow-jump vs same pursuit plus observed-arrow evasion","player",bowExperiment?"GroundAgent vanilla tickMovement; initial distance >6: 30/45/60/75-degree forward evasion, horizon latest release +48, execute 1; live arrows 12 ticks, execute 2":"GroundAgent vanilla tickMovement; candidate paths 12 ticks, execute 2 then renew","arrow","dry-air position then .99 velocity drag and .05 gravity; block raycast; relative swept-body slab test with .3 conservative padding","scope",bowExperiment?"client bow-use observations; approximate pre-release hypotheses, replaced by observed arrows; dynamic mob pushing omitted":"client observations only; no bow timing or unknown future arrows; dynamic mob pushing is omitted and errors measured; unsupported rollouts fall back visibly"));
         if(jumpExperiment && !projectileExperiment)c.event("contact_jump_plan",Map.of("cases",trials.size(),"comparison","same v137 horizontal controller; NONE vs IMMEDIATE vs CONFIRMED; three interleaved repeats per geometry","confirmed","health decreased after sent pull; target feet >.2 above player; horizontal separation <1.3; grounded and clear overhead","input","one jump pulse per nonlethal pull; request expires after 12 client ticks; stale movement disables pulse","limits","jump may change crit and follow-up timing; inspect actual server attack probe, not assumed damage"));
         if(robustnessExperiment && !projectileExperiment)c.event("contact_robustness_plan",Map.of("cases",trials.size(),"layouts",List.of("near: 2 blocks","far: 8 blocks","diagonal: +3 X / +4 Z","wall: target at 2.5,4,5; wall X=3"),"comparison","v136 servo vs v137 attack-window interception; three interleaved repeats; identical attacks; final no-attack gap control","limits","flat floor plus one straight side wall, no obstacle pathfinding or projectile dodge; PASS validates measurement, not superiority"));
         if(trackingExperiment && !projectileExperiment)c.event("contact_tracking_plan",Map.of("cases",trials.size(),"comparison",impulseExperiment?"v136 servo vs attack-window interception; identical attacks and three interleaved repeats":"v135 threshold pursuit vs per-client-tick input servo, with and without attacks; three interleaved repeats",
@@ -231,7 +258,11 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
                     c.event("tactical_fixture_invalid",Map.of("snapshot",ready.toString(),"retry",recoveries));if(recoveries++>=2){fail(c,"TACTICAL_FIXTURE_INVALID");return;}setup(c,false);return;
                 }
                 saved=c.client.player.input;owned=new EscapeInput(c.client.player);if(jumpExperiment)owned.jumper=new ContactJumpFollow(trial().jumpMode());
-                if(evasionControl()){owned.evasion=new ArrowEvasionExperiment(target);owned.context=c.client;int caseNumber=index+1;owned.evasionLog=data->{Map<String,Object> row=new LinkedHashMap<>(data);row.put("case",caseNumber);c.event("projectile_evasion_update",row);};}
+                if(evasionControl()){owned.evasion=new ArrowEvasionExperiment(target,anticipatoryControl());owned.context=c.client;int caseNumber=index+1;owned.evasionLog=data->{Map<String,Object> row=new LinkedHashMap<>(data);row.put("case",caseNumber);c.event("projectile_evasion_update",row);};}
+                if(blockControl()){
+                    owned.blockGuard=new ArrowBlockGuard(c.client.world,target);owned.context=c.client;int caseNumber=index+1;
+                    owned.guardLog=data->{Map<String,Object> row=new LinkedHashMap<>(data);row.put("case",caseNumber);c.event("block_guard_update",row);};
+                }
                 c.client.player.input=owned;autoJump=c.client.options.autoJump;c.client.options.autoJump=false;c.client.options.keySprint.setPressed(false);
                 c.client.player.inventory.selectedSlot=1;c.client.getNetworkHandler().sendPacket(new UpdateSelectedSlotC2SPacket(1));enter(c,Phase.PREPARE);return;
             case PREPARE:
@@ -256,6 +287,18 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
     private void walk(CreativeTestContext c){owned.escape=true;owned.validUntil=c.client.player.age+4;}
     private void follow(CreativeTestContext c,Snapshot s){
         double dx=s.tx()-s.px(),dz=s.tz()-s.pz(),d=Math.hypot(dx,dz);boolean previous=chasing;
+        if(projectileExperiment){
+            Entity targetEntity=c.client.world.getEntityById(s.id());
+            if(targetEntity instanceof MobEntity mob){
+                if(owned.blockGuard!=null)owned.blockGuard.observeEnemy(mob);
+                boolean using=mob.isUsingItem();int draw=mob.getItemUseTime();int clientAge=c.client.player.age;
+                if(owned.evasion!=null)owned.evasion.observeBow(mob,clientAge,using && mob.getMainHandStack().getItem()==Items.BOW,draw);
+                if(using!=lastBowUsing || clientAge-lastBowLogAge>=4){
+                    c.event("ranged_bow_observation",Map.of("case",index+1,"clientAge",clientAge,"snapshotTick",s.tick(),"usingItem",using,"itemUseTicks",draw,"holdingBow",mob.getMainHandStack().getItem()==Items.BOW,"horizontalDistance",d,"playerY",s.py(),"targetY",s.ty()));
+                    lastBowUsing=using;lastBowLogAge=clientAge;
+                }
+            }
+        }
         owned.targetX=s.tx();owned.targetZ=s.tz();
         if(owned.jumper!=null){
             owned.jumper.observe(s.tick(),s.health(),s.ty()-s.py(),d);
@@ -323,6 +366,7 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
     private void setup(CreativeTestContext c,boolean resetRetries){
         restore(c);stopProbe();if(resetRetries)recoveries=0;if(target!=null)c.command("/kill "+target);
         c.command("/kill @e[type=minecraft:arrow]");
+        lastBowUsing=false;lastBowLogAge=-100;
         target=UUID.randomUUID();previousExposure=null;overlapObservedTicks=0;overlapSamples=0;overlapObservedHealthLoss=0;arrowShots=List.of();approachTick=-1;chasing=haveTravelSample=false;measuredTravel=0;chaseUpdates=0;reply=latest=null;querying=false;pending=confirmed=false;firstTick=lastTick=lastAttack=exitTick=-1;previousHealth=1000;damage=0;minimum=1000;samples.clear();attacks.clear();probe=List.of();
         observation=CriticalCombatScenario.beginObservation(c.client.player.getUuid(),List.of(target),rows->probe=rows);
         if(overlapExperiment)arrowProbe=new RangedArrowProbe(c.client.player.getUuid(),target);
@@ -334,6 +378,7 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
         server.execute(()->{if(closed || !expected.equals(target))return;ServerPlayerEntity p=server.getPlayerManager().getPlayer(player);if(p!=null)p.setVelocity(0,0,0);});
         sprint(c,false);c.command("/tp @s 0.5 4.0 0.5 0 0");c.command("/clear @s");c.command("/effect give @s minecraft:instant_health 1 10 true");
         c.command("/replaceitem entity @s hotbar.1 minecraft:iron_axe");
+        if(blockExperiment)c.command("/replaceitem entity @s hotbar.2 minecraft:cobblestone 8");
         c.command("/summon minecraft:"+trial().group()+" "+spawnX()+" 4.0 "+spawnZ()+" {UUID:"+PacketCombatScenario.uuidNbt(target)+",NoAI:1b,Silent:1b,PersistenceRequired:1b,IsBaby:0b}");
         c.command("/attribute "+target+" minecraft:generic.knockback_resistance base set 0");
         c.command("/data merge entity "+target+" {Health:20f,CanPickUpLoot:0b,ArmorItems:[{},{},{},{}],HandItems:"+(trial().ranged()?"[{id:\"minecraft:bow\",Count:1b},{}]":"[{},{}]")+"}");
@@ -380,6 +425,7 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
     }
     private void finish(CreativeTestContext c,Snapshot s){
         Map<String,Object> nativeTiming=clientArrowClock==null?Map.of():clientArrowClock.summary();
+        Map<String,Object> guardSummary=owned!=null && owned.blockGuard!=null?owned.blockGuard.summary():Map.of();
         Map<String,Object> evasionSummary=owned!=null && owned.evasion!=null?owned.evasion.summary():Map.of();
         List<Map<String,Object>> jumpInputs=owned==null?List.of():List.copyOf(owned.jumpInputs);
         Map<String,Object> jumpSummary=owned!=null && owned.jumper!=null?owned.jumper.summary():Map.of();
@@ -394,7 +440,16 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
             if(yawError>180)yawError-=360;if(yawError<-180)yawError+=360;yawError=Math.abs(yawError);
         }
         boolean firstCondition=!trial().attack() || !head.isEmpty() && head.get("sprinting").equals(true) && yawError<1 && ((Number)head.get("cooldown")).doubleValue()>=.99;
-        Map<String,Object> row=new LinkedHashMap<>();row.put("firstAttackConditionMatched",firstCondition);row.put("firstYawErrorDegrees",yawError);row.put("firstHitDamage",firstDamage);row.put("case",index+1);row.put("group",trial().group());row.put("tactic",trial().tactic());row.put("repeat",trial().repeat());row.put("layout",trial().layout());row.put("jumpMode",trial().jumpMode().name());row.put("jump",jumpSummary);row.put("jumpInputs",jumpInputs);row.put("evasion",evasionSummary);row.put("nativeArrowTiming",nativeTiming);row.put("attackEnabled",trial().attack());
+        Map<String,Object> row=new LinkedHashMap<>();row.put("firstAttackConditionMatched",firstCondition);row.put("firstYawErrorDegrees",yawError);row.put("firstHitDamage",firstDamage);row.put("case",index+1);row.put("group",trial().group());row.put("tactic",trial().tactic());row.put("repeat",trial().repeat());row.put("layout",trial().layout());row.put("jumpMode",trial().jumpMode().name());row.put("jump",jumpSummary);row.put("jumpInputs",jumpInputs);row.put("evasion",evasionSummary);row.put("blockGuard",guardSummary);row.put("nativeArrowTiming",nativeTiming);row.put("attackEnabled",trial().attack());
+        if(projectileExperiment && !arrowShots.isEmpty()){
+            Map<String,Object> firstShot=arrowShots.get(0);
+            List<?> playerBox=(List<?>)firstShot.get("playerBox"),ownerBox=(List<?>)firstShot.get("ownerBox");
+            if(playerBox!=null && ownerBox!=null && playerBox.size()==6 && ownerBox.size()==6){
+                double dx=(((Number)ownerBox.get(0)).doubleValue()+((Number)ownerBox.get(3)).doubleValue()-((Number)playerBox.get(0)).doubleValue()-((Number)playerBox.get(3)).doubleValue())/2;
+                double dz=(((Number)ownerBox.get(2)).doubleValue()+((Number)ownerBox.get(5)).doubleValue()-((Number)playerBox.get(2)).doubleValue()-((Number)playerBox.get(5)).doubleValue())/2;
+                row.put("firstShotHorizontalDistance",Math.hypot(dx,dz));row.put("firstShotTick",firstShot.get("tick"));
+            }
+        }
         if(overlapExperiment){
             long overlapShots=arrowShots.stream().filter(a->a.get("overlap").equals(true)).count();
             row.put("arrowShots",arrowShots);row.put("arrowSpawnCount",arrowShots.size());row.put("arrowSpawnsWhileOverlap",overlapShots);
@@ -463,14 +518,39 @@ public final class TacticalKnockbackScenario implements CreativeWorldScenario {
             if(!timingHook){c.complete(TestBatch.Outcome.ERROR,"CLIENT_ARROW_TIMING_HOOK_NOT_OBSERVED",Map.of("cases",results.size()));return;}
             boolean exercised=results.stream().filter(r->"evasion".equals(r.get("contactController"))).anyMatch(r->((Number)((Map<?,?>)r.get("evasion")).get("plans")).intValue()>0);
             if(!exercised){c.complete(TestBatch.Outcome.ERROR,"NO_LIVE_ARROW_PREDICTION_EXERCISED",Map.of("cases",results.size()));return;}
-            for(String layout:List.of("near","far","diagonal","wall"))for(String control:List.of("impulse","evasion")){
+            for(String layout:bowExperiment || blockExperiment?FIRST_ARROW_LAYOUTS:List.of("near","far","diagonal","wall"))for(String control:blockExperiment?List.of("block_guard","evasion"):bowExperiment?List.of("advance","evasion"):List.of("impulse","evasion")){
                 List<Map<String,Object>> selected=results.stream().filter(r->layout.equals(r.get("layout")) && control.equals(r.get("contactController"))).toList();
                 c.event("projectile_evasion_summary",Map.of("layout",layout,"controller",control,"runs",selected.size(),"damage",selected.stream().mapToDouble(r->((Number)r.get("damage")).doubleValue()).sum(),"kills",selected.stream().filter(r->r.get("killed").equals(true)).count(),"meanTotalTicks",selected.stream().mapToDouble(r->((Number)r.get("totalCombatTicks")).doubleValue()).average().orElse(0)));
             }
         }
-        c.complete(observed&&pursuit&&active&&blanks&&arrowObserver?TestBatch.Outcome.PASS:TestBatch.Outcome.ERROR,observed&&pursuit&&active&&blanks&&arrowObserver?"TACTICAL_MEASUREMENT_COMPLETE":"TACTICAL_CONTROLS_FAILED",Map.of("cases",results.size(),"observer",observed,"targeting",pursuit,"activeAttacks",active,"blankControls",blanks,"arrowObserver",arrowObserver));
+        if(bowExperiment){
+            List<Map<String,Object>> control=results.stream().filter(r->"evasion".equals(r.get("contactController"))).toList();
+            List<Map<String,Object>> selective=results.stream().filter(r->"advance".equals(r.get("contactController"))).toList();
+            double controlDamage=control.stream().mapToDouble(r->((Number)r.get("damage")).doubleValue()).sum();
+            double selectiveDamage=selective.stream().mapToDouble(r->((Number)r.get("damage")).doubleValue()).sum();
+            double controlTicks=control.stream().mapToDouble(r->((Number)r.get("totalCombatTicks")).doubleValue()).sum();
+            double selectiveTicks=selective.stream().mapToDouble(r->((Number)r.get("totalCombatTicks")).doubleValue()).sum();
+            long overrides=selective.stream().mapToLong(r->((Number)((Map<?,?>)r.get("evasion")).get("preemptivePlans")).longValue()).sum();
+            long controlKills=control.stream().filter(r->Boolean.TRUE.equals(r.get("killed"))).count();
+            long selectiveKills=selective.stream().filter(r->Boolean.TRUE.equals(r.get("killed"))).count();
+            c.event("first_arrow_efficacy_summary",Map.of("controlKills",controlKills,"advanceKills",selectiveKills,"controlDamage",controlDamage,"advanceDamage",selectiveDamage,"controlTicks",controlTicks,"advanceTicks",selectiveTicks,"overrides",overrides,
+                    "assessment",selectiveKills<controlKills?"KILL_REGRESSION":selectiveDamage>controlDamage?"DAMAGE_REGRESSION":selectiveDamage<controlDamage?"LOWER_DAMAGE_THIS_BATCH":selectiveTicks>controlTicks?"SAME_DAMAGE_SLOWER":"NO_DAMAGE_REGRESSION_THIS_BATCH",
+                    "meaning","measurement PASS is not efficacy; three repeats are not a statistical guarantee; zero speculative overrides is allowed"));
+        }
+        boolean guardExercised=!blockExperiment || results.stream().filter(r->"block_guard".equals(r.get("contactController"))).anyMatch(r->((Number)((Map<?,?>)r.get("blockGuard")).get("confirmed")).intValue()>=1 && Boolean.TRUE.equals(((Map<?,?>)r.get("blockGuard")).get("nativeIntercept")));
+        if(blockExperiment)for(String layout:FIRST_ARROW_LAYOUTS){
+            List<Map<String,Object>> control=results.stream().filter(r->"evasion".equals(r.get("contactController")) && layout.equals(r.get("layout"))).toList();
+            List<Map<String,Object>> guard=results.stream().filter(r->"block_guard".equals(r.get("contactController")) && layout.equals(r.get("layout"))).toList();
+            c.event("block_guard_summary",Map.of("layout",layout,"controlDamage",control.stream().mapToDouble(r->((Number)r.get("damage")).doubleValue()).sum(),"guardDamage",guard.stream().mapToDouble(r->((Number)r.get("damage")).doubleValue()).sum(),"nativeIntercepts",guard.stream().filter(r->Boolean.TRUE.equals(((Map<?,?>)r.get("blockGuard")).get("nativeIntercept"))).count(),"confirmedBlocks",guard.stream().mapToInt(r->((Number)((Map<?,?>)r.get("blockGuard")).get("confirmed")).intValue()).sum(),"guardKills",guard.stream().filter(r->Boolean.TRUE.equals(r.get("killed"))).count(),"guardMeanTicks",guard.stream().mapToDouble(r->((Number)r.get("totalCombatTicks")).doubleValue()).average().orElse(0)));
+        }
+        boolean forwardExercised=!bowExperiment || results.stream().filter(r->"advance".equals(r.get("contactController"))).anyMatch(r->{
+            Map<?,?> data=(Map<?,?>)r.get("evasion");
+            return ((Number)data.get("preemptivePlans")).intValue()+((Number)data.get("advancingArrowPlans")).intValue()>0;
+        });
+        boolean measured=observed&&pursuit&&active&&blanks&&arrowObserver&&forwardExercised&&guardExercised;
+        c.complete(measured?TestBatch.Outcome.PASS:TestBatch.Outcome.ERROR,!guardExercised?"NO_SERVER_CONFIRMED_NATIVE_ARROW_BLOCK":!forwardExercised?"NO_FORWARD_APPROACH_PREDICTION_EXERCISED":measured?"TACTICAL_MEASUREMENT_COMPLETE":"TACTICAL_CONTROLS_FAILED",Map.of("cases",results.size(),"observer",observed,"targeting",pursuit,"activeAttacks",active,"blankControls",blanks,"arrowObserver",arrowObserver,"forwardExercised",forwardExercised));
     }
     private void stopProbe(){if(clientArrowClock!=null){clientArrowClock.close();clientArrowClock=null;}if(arrowProbe!=null){arrowShots=arrowProbe.snapshot();arrowProbe.close();arrowProbe=null;}if(observation!=null)try{observation.close();}catch(Exception ex){error=ex.toString();}finally{observation=null;}}
-    private void restore(CreativeTestContext c){if(owned!=null){owned.escape=false;owned.tick(false);if(c.client.player!=null && c.client.player.input==owned)c.client.player.input=saved;c.client.options.autoJump=autoJump;}owned=null;saved=null;}
+    private void restore(CreativeTestContext c){if(owned!=null){if(owned.blockGuard!=null)owned.blockGuard.close();owned.escape=false;owned.tick(false);if(c.client.player!=null && c.client.player.input==owned)c.client.player.input=saved;c.client.options.autoJump=autoJump;}owned=null;saved=null;}
     @Override public void close(CreativeTestContext c){closed=true;stopProbe();restore(c);if(c.client.player!=null && c.client.getNetworkHandler()!=null)sprint(c,false);}
 }
