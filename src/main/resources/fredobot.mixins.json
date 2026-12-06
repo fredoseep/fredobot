@@ -3,7 +3,11 @@
   "package": "com.fredoseep.mixin",
   "compatibilityLevel": "JAVA_8",
   "mixins": [
-    "ExampleMixin"
+    "ExampleMixin",
+    "CombatMobReadAccess",
+    "CombatArrowLaunchReadProbe",
+    "CombatArrowStepReadProbe",
+    "CombatArrowImpactReadProbe"
   ],
   "injectors": {
     "defaultRequire": 1

@@ -66,6 +66,8 @@ public final class ProjectileFusion {
     public static boolean flying(Entity e){
         return e.isAlive() && !contacted.containsKey(e) && (!(e instanceof PersistentProjectileEntity) || !((MotionProjectileAccess)(Object)e).fredobot$isInGround());
     }
+    /** Terrain ACK/placement changed within the same player tick. */
+    public static void invalidateTerrain(){age=-1;}
     public static List<Track> tracks(MinecraftClient c){
         if(c.world!=world){world=c.world;age=-1;contacted.clear();returnedAcceleration.clear();tracks=List.of();predictions=List.of();}
         if(c.world==null || c.player==null)return List.of();

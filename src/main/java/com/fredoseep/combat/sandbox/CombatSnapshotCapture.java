@@ -1,0 +1,164 @@
+package com.fredoseep.combat.sandbox;
+
+import com.fredoseep.mixin.CombatMobReadAccess;
+import net.minecraft.advancement.PlayerAdvancementTracker;
+import net.minecraft.fluid.Fluid;
+import net.minecraft.fluid.FluidState;
+import net.minecraft.screen.ScreenHandler;
+import net.minecraft.server.network.ServerRecipeBook;
+import net.minecraft.stat.ServerStatHandler;
+import net.minecraft.state.property.Property;
+import net.minecraft.util.Identifier;
+import net.minecraft.tag.Tag;
+import net.minecraft.util.registry.RegistryKey;
+
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.attribute.EntityAttribute;
+import net.minecraft.entity.ai.brain.Activity;
+import net.minecraft.entity.effect.StatusEffect;
+import net.minecraft.entity.EntityType;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.mob.MobEntity;
+import net.minecraft.entity.projectile.ProjectileEntity;
+import net.minecraft.item.Item;
+import net.minecraft.network.ClientConnection;
+import net.minecraft.server.network.ServerPlayNetworkHandler;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.Util;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.util.registry.Registry;
+import net.minecraft.world.World;
+import net.minecraft.world.chunk.Chunk;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+
+/** Authoritative observations only. All world/AI reads finish on the owning server thread.
+ * Reads completed FULL chunks through the non-blocking getWorldChunk(x,z) lookup.
+ * Missing terrain fails without requesting tickets, generation or waiting on chunk futures.
+ * No entity NBT writer is called: those are not assumed free of lazy state changes. */
+public final class CombatSnapshotCapture {
+    private CombatSnapshotCapture(){}
+    public static CompletableFuture<Map<String,Object>> request(MinecraftServer server,UUID playerId){
+        CompletableFuture<Map<String,Object>> result=new CompletableFuture<>();
+        server.execute(()->{try{result.complete(capture(server,playerId));}catch(Exception error){result.completeExceptionally(error);}});return result;
+    }
+    private static Map<String,Object> capture(MinecraftServer server,UUID playerId){
+        if(!server.isOnThread())throw new IllegalStateException("SERVER_THREAD_REQUIRED");
+        ServerPlayerEntity player=server.getPlayerManager().getPlayer(playerId);if(player==null)throw new IllegalStateException("PLAYER_LEFT");
+        ServerWorld world=(ServerWorld)player.world;BlockPos center=player.getBlockPos();
+        int minX=center.getX()-12,maxX=center.getX()+12,minZ=center.getZ()-12,maxZ=center.getZ()+12;
+        int minY=Math.max(0,center.getY()-4),maxY=Math.min(255,center.getY()+8);
+        Map<Long,Chunk> chunks=new LinkedHashMap<>();
+        for(int x=minX>>4;x<=maxX>>4;x++)for(int z=minZ>>4;z<=maxZ>>4;z++){
+            Chunk chunk=world.getChunkManager().getWorldChunk(x,z);
+            if(chunk==null)throw new IllegalStateException("SNAPSHOT_CHUNK_NOT_LOADED "+x+","+z);
+            chunks.put(chunkKey(x,z),chunk);
+        }
+        Map<String,Integer> paletteIds=new LinkedHashMap<>();List<Integer> cells=new ArrayList<>();List<Object> terrainPalette=new ArrayList<>();List<BlockState> terrainStates=new ArrayList<>();
+        for(int y=minY;y<=maxY;y++)for(int z=minZ;z<=maxZ;z++)for(int x=minX;x<=maxX;x++){
+            BlockPos p=new BlockPos(x,y,z);BlockState blockState=chunks.get(chunkKey(x>>4,z>>4)).getBlockState(p);terrainStates.add(blockState);String state=blockState.toString();
+            Integer id=paletteIds.get(state);if(id==null){id=paletteIds.size();paletteIds.put(state,id);terrainPalette.add(CombatShadowTerrain.describe(blockState));}cells.add(id);
+        }
+        Box bounds=new Box(minX,minY,minZ,maxX+1,maxY+1,maxZ+1);
+        List<Entity> entities=new ArrayList<>(world.getEntities(Entity.class,bounds,e->e instanceof LivingEntity || e instanceof ProjectileEntity));
+        if(entities.stream().noneMatch(e->e==player))entities.add(player);
+        entities.sort((a,b)->a.getUuid().compareTo(b.getUuid()));Map<String,Object> roots=new TreeMap<>();List<Object> actors=new ArrayList<>();List<String> mobIds=new ArrayList<>();int mobs=0;
+        for(Entity entity:entities){
+            Map<String,Object> runtime=new TreeMap<>(ReadOnlyStateGraph.fields(entity));
+            if(entity instanceof ServerPlayerEntity){
+                // Fabric's screen event context is not combat state. Never call ThreadLocal.get():
+                // that may initialize thread-local data on the real server thread.
+                String screenContext=ServerPlayerEntity.class.getName()+"#fabric_openedScreenHandler";
+                if(runtime.get(screenContext) instanceof ThreadLocal<?>)runtime.put(screenContext,new ExternalScreenContext());
+            }
+            if(entity instanceof MobEntity){
+                if(!(entity instanceof CombatMobReadAccess access))throw new IllegalStateException("READ_ONLY_MOB_MIXIN_MISSING");
+                runtime.put("@goalSelector",access.fredobot$readGoals());runtime.put("@targetSelector",access.fredobot$readTargetGoals());mobIds.add(entity.getUuid().toString());mobs++;
+            }
+            roots.put(entity.getUuid().toString(),runtime);Vec3d v=entity.getVelocity();
+            actors.add(Map.of("uuid",entity.getUuid().toString(),"type",Registry.ENTITY_TYPE.getId(entity.getType()).toString(),"position",List.of(entity.getX(),entity.getY(),entity.getZ()),"velocity",List.of(v.x,v.y,v.z),"base",CombatActorBase.capture(entity),"action",CombatActionState.capture(entity),"damage",CombatDamageState.capture(entity)));
+        }
+        List<String> actorIds=List.copyOf(roots.keySet());roots.put("@worldRandom",world.random);
+        var graph=new ReadOnlyStateGraph(CombatSnapshotCapture::leaf,4096,32).capture(roots);
+        Map<String,Object> out=new LinkedHashMap<>();out.put("schema","fredobot-combat-snapshot/1");out.put("minecraft","1.16.1");out.put("stage","SNAPSHOT_ONLY");out.put("nativeReplayReady",false);
+        out.put("captureClock",Map.of("schema","fredobot-capture-clock/1","monotonicNanos",Util.getMeasuringTimeNano()));out.put("worldTimeOfDay",world.getTimeOfDay());
+        out.put("arrowImpacts",CombatArrowImpactCapture.snapshot(world));out.put("arrowSteps",CombatArrowStepCapture.snapshot(world,mobIds));out.put("arrowLaunches",CombatArrowLaunchCapture.snapshot(world,mobIds));
+        out.put("dimension",world.getRegistryKey().getValue().toString());out.put("worldTick",world.getTime());out.put("difficulty",world.getDifficulty().name());out.put("player",playerId.toString());
+        out.put("terrainPalette",List.copyOf(terrainPalette));out.put("terrainFingerprint",new CombatShadowTerrain(new int[]{minX,minY,minZ,maxX,maxY,maxZ},terrainStates.toArray(BlockState[]::new)).fingerprint());
+        out.put("bounds",List.of(minX,minY,minZ,maxX,maxY,maxZ));out.put("cellOrder","Y_Z_X");out.put("palette",List.copyOf(paletteIds.keySet()));out.put("cells",List.copyOf(cells));out.put("actors",List.copyOf(actors));out.put("mobCount",mobs);out.put("runtime",graph);out.put("coreCoverage",coverage(graph,actorIds,mobIds));
+        out.put("bindingAudit",CombatSnapshotBindings.inspect(graph,actorIds));
+        out.put("runtimeScope","COMBAT_RUNTIME_WITH_EXPLICIT_EXTERNAL_SYSTEMS");out.put("excludedSystems",List.of("ADVANCEMENT_TRACKER","RECIPE_BOOK","STAT_HANDLER","SCREEN_HANDLER","FABRIC_SCREEN_CONTEXT"));return Map.copyOf(out);
+    }
+    /** Checks top-level actor and AI-selector roots separately from optional/unsupported details. */
+    private static Map<String,Object> coverage(Map<String,Object> graph,List<String> actors,List<String> mobs){
+        List<?> nodes=(List<?>)graph.get("nodes");Map<String,Object> roots=entries(graph.get("root"),nodes);int actorCount=0,selectorCount=0;
+        for(String actor:actors){Object ref=roots.get(actor);if(!hasNode(ref,nodes))continue;actorCount++;
+            if(mobs.contains(actor)){Map<String,Object> fields=entries(ref,nodes);if(hasNode(fields.get("@goalSelector"),nodes))selectorCount++;if(hasNode(fields.get("@targetSelector"),nodes))selectorCount++;}
+        }
+        boolean worldRandom=hasNode(roots.get("@worldRandom"),nodes);boolean all=actorCount==actors.size() && selectorCount==mobs.size()*2 && worldRandom;
+        return Map.of("expectedActors",actors.size(),"capturedActors",actorCount,"expectedSelectors",mobs.size()*2,"capturedSelectors",selectorCount,"allRootsPresent",all,"worldRandomRootPresent",worldRandom,"limited",graph.get("limited"));
+    }
+    private static boolean hasNode(Object ref,List<?> nodes){return ref instanceof Map<?,?> m && m.get("ref") instanceof Number id && id.intValue()>=0 && id.intValue()<nodes.size();}
+    private static Map<String,Object> entries(Object ref,List<?> nodes){
+        Map<String,Object> out=new LinkedHashMap<>();if(!hasNode(ref,nodes))return out;
+        Map<?,?> node=(Map<?,?>)nodes.get(((Number)((Map<?,?>)ref).get("ref")).intValue());
+        if(node.get("entries") instanceof List<?> values)for(Object v:values)if(v instanceof List<?> pair && pair.size()==2 && pair.get(0) instanceof String key)out.put(key,pair.get(1));return out;
+    }
+    private static long chunkKey(int x,int z){return ((long)x<<32)|(z&0xffffffffL);}
+    @SuppressWarnings("unchecked")
+    private static <T extends Comparable<T>> String propertyValue(Property<T> property,Object value){return property.name((T)value);}
+    private record ExternalScreenContext(){}
+    private static <T> Object registered(Registry<T> registry,T value,String kind){
+        Identifier id=registry.getId(value);
+        if(id==null)throw new IllegalStateException("UNREGISTERED_SNAPSHOT_VALUE "+kind);
+        return Map.of("registry",kind,"id",id.toString());
+    }
+    private static Object leaf(Object value){
+        if(value instanceof ExternalScreenContext)return Map.of("external","FABRIC_SCREEN_CONTEXT");
+        if(value instanceof EntityAttribute attribute)return registered(Registry.ATTRIBUTE,attribute,"minecraft:attribute");
+        if(value instanceof StatusEffect effect)return registered(Registry.STATUS_EFFECT,effect,"minecraft:mob_effect");
+        if(value instanceof Activity activity)return registered(Registry.ACTIVITY,activity,"minecraft:activity");
+        if(value instanceof Class<?> type)return Map.of("classRef",type.getName());
+        if(value instanceof PlayerAdvancementTracker)return Map.of("external","ADVANCEMENT_TRACKER");
+        if(value instanceof ServerRecipeBook)return Map.of("external","RECIPE_BOOK");
+        if(value instanceof ServerStatHandler)return Map.of("external","STAT_HANDLER");
+        if(value instanceof ScreenHandler)return Map.of("external","SCREEN_HANDLER");
+        if(value instanceof Identifier id)return Map.of("identifier",id.toString());
+        if(value instanceof RegistryKey<?> key)return Map.of("registryKey",key.getValue().toString());
+        if(value instanceof Tag<?>){
+            // CachedTag.getValues() can refresh its cache. Read identifier fields directly instead.
+            List<Identifier> ids=ReadOnlyStateGraph.fields(value).values().stream().filter(v->v instanceof Identifier).map(v->(Identifier)v).toList();
+            if(ids.size()==1)return Map.of("tagReference",ids.get(0).toString(),"requiresRegistryBinding",true);
+        }
+        if(value instanceof Property<?> property)return Map.of("property",property.getName(),"propertyType",property.getClass().getName());
+        if(value instanceof FluidState state){
+            Map<String,String> properties=new TreeMap<>();for(var entry:state.getEntries().entrySet())properties.put(entry.getKey().getName(),propertyValue(entry.getKey(),entry.getValue()));
+            return Map.of("fluidState",Registry.FLUID.getId(state.getFluid()).toString(),"properties",Map.copyOf(properties));
+        }
+        if(value instanceof Fluid fluid)return Map.of("fluid",Registry.FLUID.getId(fluid).toString());
+        if(value instanceof Entity e)return Map.of("entityRef",e.getUuid().toString());
+        if(value instanceof World)return Map.of("external","WORLD");
+        if(value instanceof MinecraftServer)return Map.of("external","SERVER");
+        if(value instanceof EntityType<?> e)return Map.of("entityType",Registry.ENTITY_TYPE.getId(e).toString());
+        if(value instanceof BlockState state)return Map.of("blockState",state.toString());
+        if(value instanceof Block block)return Map.of("block",Registry.BLOCK.getId(block).toString());
+        if(value instanceof Item item)return Map.of("item",Registry.ITEM.getId(item).toString());
+        if(value instanceof BlockPos p)return Map.of("blockPos",List.of(p.getX(),p.getY(),p.getZ()));
+        if(value instanceof Vec3d v)return Map.of("vec3",List.of(v.x,v.y,v.z));
+        if(value instanceof Box b)return Map.of("box",List.of(b.minX,b.minY,b.minZ,b.maxX,b.maxY,b.maxZ));
+        String name=value.getClass().getName();
+        if(value instanceof Thread || value instanceof ClassLoader || value instanceof ClientConnection || value instanceof ServerPlayNetworkHandler || name.startsWith("java.util.concurrent.locks."))return Map.of("external",name);
+        return null;
+    }
+}

@@ -38,6 +38,8 @@ public final class ThreatNavigationScenario implements CreativeWorldScenario {
     private double damage,maxSide;
     private boolean savedEnabled;
     private ThreatNavigationExperiment controller;
+    private AutoCloseable attackObservation;
+    private List<Map<String,Object>> nativeAttacks=List.of();
     @Override public String name(){return "threat_navigation";}
     private String layout(){return trials.get(index).layout();}
     @Override public void start(CreativeTestContext c){
@@ -56,6 +58,7 @@ public final class ThreatNavigationScenario implements CreativeWorldScenario {
         }
         for(UUID id:ids)spawnFixture(c,id);
         if(layout().equals("entity_exempt"))MobAvoidance.setExempt(ids.get(0),true);
+        nativeAttacks=List.of();attackObservation=CriticalCombatScenario.beginObservation(c.client.player.getUuid(),ids,rows->nativeAttacks=rows);
         enteredAge=c.client.player.age;lastSpawnAttempt=enteredAge;spawnRetries=0;phase=0;c.phase("THREAT NAV "+(index+1)+"/"+trials.size()+" "+layout()+" PREPARE");
     }
     private void spawnFixture(CreativeTestContext c,UUID id){
@@ -124,6 +127,7 @@ public final class ThreatNavigationScenario implements CreativeWorldScenario {
         if(layout().equals("ambush") && !ambushReleased && age-startAge>=20){release(c);ambushReleased=true;c.event("threat_ambush_release",Map.of("age",age,"player",List.of(c.client.player.getX(),c.client.player.getY(),c.client.player.getZ())));}
         if(controller.done() || age-startAge>800 || !c.client.player.isAlive()){
             Map<String,Object> row=new LinkedHashMap<>(controller.summary());row.put("case",index+1);row.put("layout",layout());row.put("damage",damage);row.put("maxSideDistance",maxSide);row.put("ticks",age-startAge);row.put("arrived",controller.phase().equals("DONE"));row.put("observedAggression",seenAggression);row.put("enabled",MobAvoidance.isEnabled());row.put("entityExempt",layout().equals("entity_exempt"));
+            stopAttackObservation();row.put("serverAttackEvents",nativeAttacks);row.put("serverAttackHeads",nativeAttacks.stream().filter(e->"ATTACK_HEAD".equals(e.get("signal"))).count());row.put("serverCritSignals",nativeAttacks.stream().filter(e->"CRIT_PARTICLES".equals(e.get("signal"))).count());row.put("serverProbeComplete",((Number)row.get("serverAttackHeads")).longValue()==((Number)row.get("attacks")).longValue());
             results.add(Map.copyOf(row));c.event("threat_navigation_result",row);stop();
             if(++index<trials.size()){setup(c);return;}
             boolean arrived=results.stream().allMatch(r->Boolean.TRUE.equals(r.get("arrived")));
@@ -139,6 +143,7 @@ public final class ThreatNavigationScenario implements CreativeWorldScenario {
             c.complete(!functional?TestBatch.Outcome.ERROR:protectedDamage==0?TestBatch.Outcome.PASS:TestBatch.Outcome.MISMATCH,"THREAT_NAVIGATION_COMPLETE",summary);
         }
     }
-    private void stop(){if(controller!=null){controller.close();controller=null;}}
+    private void stopAttackObservation(){if(attackObservation!=null){try{attackObservation.close();}catch(Exception error){throw new IllegalStateException("Closing attack observer",error);}finally{attackObservation=null;}}}
+    private void stop(){stopAttackObservation();if(controller!=null){controller.close();controller=null;}}
     @Override public void close(CreativeTestContext c){closed=true;stop();for(UUID id:ids)MobAvoidance.setExempt(id,false);MobAvoidance.setEnabled(savedEnabled);}
 }

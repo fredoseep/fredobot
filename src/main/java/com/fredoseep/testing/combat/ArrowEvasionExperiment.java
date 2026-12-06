@@ -105,6 +105,15 @@ public final class ArrowEvasionExperiment {
     private Control current;
     public ArrowEvasionExperiment(UUID target){this(target,false);}
     public ArrowEvasionExperiment(UUID target,boolean anticipate){this.target=target;this.anticipate=anticipate;this.threatOwners=Set.of(target);}
+    public void invalidateTerrain(){lastAge=-1;plannedRevision=-1;current=null;}
+    /** Includes the current body and exact analog strength; native terrain admission still applies. */
+    public static List<Box> movementPath(MinecraftClient c,Control action){
+        return FusionWorld.in(c.world,Map.of(),()->{
+            GroundAgent ghost=GroundAgent.forCombatPrediction(c,c.player);List<Box> path=new ArrayList<>();path.add(ghost.getBoundingBox());
+            for(int i=0;i<12;i++){ghost.stepCombatInput(action.x(),action.z(),action.jump() && i==0);path.add(ghost.getBoundingBox());}
+            return List.copyOf(path);
+        });
+    }
     public Control update(MinecraftClient c,double targetX,double targetZ,Consumer<Map<String,Object>> log){
         try{return calculate(c,targetX,targetZ,log);}
         catch(RuntimeException failure){predictionErrors++;lastAge=c.player.age;current=null;expectedPlayer=null;expectedArrows=Map.of();log.accept(Map.of("kind","prediction_error","age",lastAge,"error",failure.toString()));return null;}

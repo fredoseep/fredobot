@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -33,71 +34,76 @@ import java.util.function.Consumer;
  * Ghast fireballs are reflected by GhastFireballReturn, never blocked here.
  */
 public final class ArrowBlockGuard implements AutoCloseable {
-    private record Choice(ProjectileFusion.Track track,List<BlockPos> placements,double intercept,double hit){}
+    private record Choice(ProjectileFusion.Track track,List<BlockPos> placements,double intercept,double hit,int coverage){}
+    private record Watch(ProjectileFusion.Track track,List<BlockPos> blocks,int age){}
     private static ArrowBlockGuard active;
     private final GhastFireballReturn returnFireball=new GhastFireballReturn();
     private final World world;
     private final UUID shooter;
     private BlockPos pending,base;
+    private final Map<UUID,Watch> watching=new LinkedHashMap<>();
+    private int terrainRevision;
+    private final Set<BlockPos> unconfirmed=new LinkedHashSet<>();
     private Choice choice;
-    private int index,requestAge,requestVersion,receiptVersion,requests,confirmed,receipts,lastAge=-1,waitAge;
-    private boolean receiptSolid,closed,intercepted,movingBypass;
-    private double forwardX,forwardZ;
-    private int bypassAge,corner;
-    private List<Vec3d> corners=List.of();
+    private int requestAge,requestVersion,receiptVersion,requests,confirmed,receipts,lastAge=-1;
+    private boolean receiptSolid,closed,intercepted;
     private String failure="NONE",phase="WAIT_PROJECTILE";
     private final Map<String,Integer> rejected=new LinkedHashMap<>();
     public ArrowBlockGuard(World world,UUID shooter){this.world=world;this.shooter=shooter;active=this;}
     public void observeEnemy(Entity enemy){} // Retained API; speculative shooter aim no longer places blocks.
-    public boolean bypassing(){return movingBypass;}
+    public boolean bypassing(){return false;}
+    public int terrainRevision(){return terrainRevision;}
+    /** Unacknowledged local placement must not make a live arrow look safely blocked. */
+    public Map<BlockPos,BlockState> unconfirmedBlocks(){Map<BlockPos,BlockState> edits=new LinkedHashMap<>();for(BlockPos p:unconfirmed)edits.put(p,Blocks.AIR.getDefaultState());return Map.copyOf(edits);}
     public static void blockUpdate(World world,BlockPos pos,BlockState state){
         ArrowBlockGuard g=active;
-        if(g==null || g.closed || g.world!=world || g.pending==null || !g.pending.equals(pos))return;
+        if(g==null || g.closed || g.world!=world)return;
+        if(g.unconfirmed.remove(pos))g.terrainRevision++;
+        if(g.pending==null || !g.pending.equals(pos))return;
         g.receiptVersion++;g.receipts++;g.receiptSolid=state.getBlock()==Blocks.COBBLESTONE;
     }
     public ArrowEvasionExperiment.Control update(MinecraftClient c,double tx,double tz,Consumer<Map<String,Object>> log){
         if(closed || c.world!=world || c.player==null)return null;
-        if(lastAge==c.player.age)return pending==null?null:held();lastAge=c.player.age;
-        try{returnFireball.update(c,log);return step(c,log);}catch(RuntimeException e){cancel(c,log,"EXCEPTION "+e);return null;}
+        return update(c,ProjectileFusion.playerPath(c),log);
     }
-    private ArrowEvasionExperiment.Control step(MinecraftClient c,Consumer<Map<String,Object>> log){
-        if(pending!=null){
-            if(receiptVersion>requestVersion){
-                if(!receiptSolid || c.world.getBlockState(pending).getBlock()!=Blocks.COBBLESTONE){cancel(c,log,"SERVER_REJECTED_OR_REVERTED");return null;}
-                confirmed++;event(log,"PLACEMENT_CONFIRMED",Map.of("position",pos(pending),"ackDelay",c.player.age-requestAge));pending=null;index++;
-                if(index>=choice.placements().size()){phase="WAIT_HIT";waitAge=c.player.age;beginBypass(c,log);return bypass(c,log);}
-            }else if(c.player.age-requestAge>=8){cancel(c,log,"SERVER_ACK_TIMEOUT");return null;}
-            else return held();
-        }
-        if(phase.equals("WAIT_HIT")){
-            Entity p=choice.track().entity();
+    /** Proposed native movement comes from the same action the combat controller will apply.
+     * Placement never owns movement; ACK and projectile contact are observed independently. */
+    public ArrowEvasionExperiment.Control update(MinecraftClient c,List<Box> playerPath,Consumer<Map<String,Object>> log){
+        if(closed || c.world!=world || c.player==null || lastAge==c.player.age)return null;lastAge=c.player.age;
+        try{returnFireball.update(c,log);step(c,playerPath,log);}catch(RuntimeException e){cancel(c,log,"EXCEPTION "+e);}return null;
+    }
+    private void watchContacts(MinecraftClient c,Consumer<Map<String,Object>> log){
+        var iterator=watching.entrySet().iterator();
+        while(iterator.hasNext()){
+            Watch w=iterator.next().getValue();Entity p=w.track().entity();
             if(!ProjectileFusion.flying(p)){
                 Vec3d at=new Vec3d(p.getX(),p.getY(),p.getZ());
-                boolean near=choice.placements().stream().anyMatch(b->DynamicBlockPlacement.box(b).expand(.2).contains(at));
-                if(near){intercepted=true;event(log,"NATIVE_PROJECTILE_STOPPED_AT_COVER",Map.of("projectile",p.getUuid().toString(),"position",List.of(at.x,at.y,at.z)));}
-                choice=null;phase="WAIT_PROJECTILE";
-            }else if(c.player.age-waitAge>20){choice=null;phase="WAIT_PROJECTILE";}
-            // Keep moving around the placed volume while tracking the native collision.
-            return movingBypass?bypass(c,log):null;
+                if(w.blocks().stream().anyMatch(b->DynamicBlockPlacement.box(b).expand(.2).contains(at))){
+                    intercepted=true;event(log,"NATIVE_PROJECTILE_STOPPED_AT_COVER",Map.of("projectile",p.getUuid().toString(),"position",List.of(at.x,at.y,at.z)));
+                }
+                iterator.remove();
+            }else if(c.player.age-w.age()>40)iterator.remove();
         }
-        if(movingBypass)return bypass(c,log);
-        List<Box> path=ProjectileFusion.playerPath(c);
-        if(choice!=null){
-            ProjectileFusion.Track fresh=ProjectileFusion.tracks(c).stream().filter(t->t.entity()==choice.track().entity()).findFirst().orElse(null);
-            if(fresh==null || !Double.isFinite(ProjectileFusion.hit(fresh,path))){choice=null;phase="WAIT_PROJECTILE";beginBypass(c,log);return movingBypass?bypass(c,log):null;}
-            double arrival=intercept(fresh,choice.placements().get(choice.placements().size()-1));
-            if(arrival<1.25){cancel(c,log,"INTERCEPTION_DEADLINE_PASSED");return null;}
-        }else{
-            choice=choose(c,path);
-            if(choice==null)return null;
-            index=0;phase="PLACING";
-            Vec3d v=choice.track().entity().getVelocity();double length=Math.hypot(v.x,v.z);
-            forwardX=length<1e-6?0:-v.x/length;forwardZ=length<1e-6?1:-v.z/length;
-            event(log,"INTERCEPTION_PLANNED",Map.of("projectile",choice.track().entity().getUuid().toString(),"type",choice.track().entity().getType().toString(),"interceptTick",choice.intercept(),"playerHitTick",choice.hit(),"placements",choice.placements().stream().map(ArrowBlockGuard::pos).toList()));
+    }
+    private void step(MinecraftClient c,List<Box> path,Consumer<Map<String,Object>> log){
+        watchContacts(c,log);
+        if(pending!=null){
+            if(receiptVersion>requestVersion){
+                if(!receiptSolid || c.world.getBlockState(pending).getBlock()!=Blocks.COBBLESTONE){cancel(c,log,"SERVER_REJECTED_OR_REVERTED");return;}
+                confirmed++;terrainRevision++;event(log,"PLACEMENT_CONFIRMED",Map.of("position",pos(pending),"ackDelay",c.player.age-requestAge));
+                UUID id=choice.track().entity().getUuid();Watch prior=watching.get(id);List<BlockPos> blocks=new ArrayList<>(prior==null?List.of():prior.blocks());blocks.add(pending);
+                watching.put(id,new Watch(choice.track(),List.copyOf(blocks),c.player.age));
+                pending=null;choice=null;phase="WAIT_PROJECTILE";
+                // A completed support is real terrain now: reassess every arrow instead of
+                // blindly continuing the old chain or waiting for one projectile to expire.
+                ProjectileFusion.invalidateTerrain();
+            }else if(c.player.age-requestAge>=8){cancel(c,log,"SERVER_ACK_TIMEOUT");return;}
+            else return; // Only placement is pending. The movement controller keeps evading.
         }
-        BlockPos destination=choice.placements().get(index);
-        if(!place(c,destination,log)){cancel(c,log,"NO_VALID_SUPPORT_OR_REACH");return null;}
-        return held();
+        choice=choose(c,path);if(choice==null)return;
+        phase="PLACING";
+        event(log,"INTERCEPTION_PLANNED",Map.of("projectile",choice.track().entity().getUuid().toString(),"type",choice.track().entity().getType().toString(),"interceptTick",choice.intercept(),"playerHitTick",choice.hit(),"coverage",choice.coverage(),"placements",choice.placements().stream().map(ArrowBlockGuard::pos).toList()));
+        if(!place(c,choice.placements().get(0),log))cancel(c,log,"NO_VALID_SUPPORT_OR_REACH");
     }
     private Choice choose(MinecraftClient c,List<Box> player){
         int slot=material(c);if(slot<0)return null;
@@ -117,6 +123,7 @@ public final class ArrowBlockGuard implements AutoCloseable {
             }
             for(BlockPos destination:candidates){
                 if(!DynamicBlockPlacement.free(c,destination))continue;
+                if(player.stream().limit(3).anyMatch(b->b.intersects(DynamicBlockPlacement.box(destination)))){reject("NEXT_MOVEMENT_OCCUPIES_BLOCK");continue;}
                 double intercept=intercept(track,destination);
                 if(intercept<1.25 || intercept>=hit)continue;
                 Vec3d impact=impact(track,destination);
@@ -125,18 +132,27 @@ public final class ArrowBlockGuard implements AutoCloseable {
                 for(int t=0;t<Math.min(player.size(),(int)Math.ceil(intercept)+3);t++)
                     if(ProjectileFusion.splashDanger(track,impact,player.get(t))){unsafe=true;break;}
                 if(unsafe){reject("SPLASH_TOO_CLOSE");continue;}
-                if(DynamicBlockPlacement.face(c,destination)!=null){choices.add(new Choice(track,List.of(destination),intercept,hit));continue;}
+                if(DynamicBlockPlacement.face(c,destination)!=null){choices.add(new Choice(track,List.of(destination),intercept,hit,coverage(c,destination,player)));continue;}
                 if(available<2 || intercept<3.5)continue;
                 for(Direction direction:Direction.values()){
                     BlockPos support=destination.offset(direction);
-                    if(!DynamicBlockPlacement.free(c,support) || DynamicBlockPlacement.face(c,support)==null)continue;
+                    if(!DynamicBlockPlacement.free(c,support) || DynamicBlockPlacement.face(c,support)==null || player.stream().limit(3).anyMatch(b->b.intersects(DynamicBlockPlacement.box(support))))continue;
                     boolean usable=FusionWorld.in(c.world,Map.of(support,Blocks.COBBLESTONE.getDefaultState()),()->DynamicBlockPlacement.face(c,destination)!=null);
-                    if(usable){choices.add(new Choice(track,List.of(support,destination),intercept,hit));break;}
+                    if(usable){choices.add(new Choice(track,List.of(support,destination),intercept,hit,coverage(c,destination,player)));break;}
                 }
             }
         }
-        // Urgent player impact first, then earliest feasible intercept and fewer blocks.
-        return choices.stream().min(Comparator.comparingDouble(Choice::hit).thenComparingDouble(Choice::intercept).thenComparingInt(p->p.placements().size())).orElse(null);
+        // Urgent player impact first; among ties prefer covering more arrows, then early/cheap placement.
+        return choices.stream().min(Comparator.comparingDouble(Choice::hit).thenComparing(Comparator.comparingInt(Choice::coverage).reversed()).thenComparingDouble(Choice::intercept).thenComparingInt(p->p.placements().size())).orElse(null);
+    }
+    private static int coverage(MinecraftClient c,BlockPos block,List<Box> player){
+        int count=0;
+        for(var track:ProjectileFusion.tracks(c)){
+            if(track.entity() instanceof FireballEntity)continue;
+            double hit=ProjectileFusion.hit(track,player),at=intercept(track,block);
+            if(Double.isFinite(hit) && at>1.25 && at<hit)count++;
+        }
+        return count;
     }
     private static double intercept(ProjectileFusion.Track track,BlockPos pos){
         double time=Double.POSITIVE_INFINITY;
@@ -161,7 +177,7 @@ public final class ArrowBlockGuard implements AutoCloseable {
         int old=c.player.inventory.selectedSlot;float yaw=c.player.yaw,pitch=c.player.pitch;Vec3d point=hit.getPos(),eye=c.player.getCameraPosVec(1);
         double dx=point.x-eye.x,dz=point.z-eye.z,dy=point.y-eye.y;
         float aimYaw=(float)Math.toDegrees(Math.atan2(-dx,dz)),aimPitch=(float)-Math.toDegrees(Math.atan2(dy,Math.hypot(dx,dz)));
-        pending=destination;requestAge=c.player.age;requestVersion=receiptVersion;requests++;base=destination;
+        terrainRevision++;unconfirmed.add(destination);pending=destination;requestAge=c.player.age;requestVersion=receiptVersion;requests++;base=destination;
         try{
             if(!sneaking){c.player.setSneaking(true);c.getNetworkHandler().sendPacket(new ClientCommandC2SPacket(c.player,ClientCommandC2SPacket.Mode.PRESS_SHIFT_KEY));}
             c.player.inventory.selectedSlot=material;c.getNetworkHandler().sendPacket(new UpdateSelectedSlotC2SPacket(material));
@@ -175,41 +191,10 @@ public final class ArrowBlockGuard implements AutoCloseable {
         }
         return true;
     }
-    private void beginBypass(MinecraftClient c,Consumer<Map<String,Object>> log){
-        double tx=c.player.getX()+forwardX*8,tz=c.player.getZ()+forwardZ*8;
-        if(base==null || c.world.getBlockState(base).getBlock()!=Blocks.COBBLESTONE){movingBypass=false;return;}
-        double sideX=-forwardZ,sideZ=forwardX;List<Vec3d> best=null;double bestScore=Double.POSITIVE_INFINITY;
-        for(int sign:new int[]{-1,1}){
-            Vec3d first=new Vec3d(base.getX()+.5+sideX*sign*1.1-forwardX*1.05,c.player.getY(),base.getZ()+.5+sideZ*sign*1.1-forwardZ*1.05);
-            Vec3d second=new Vec3d(base.getX()+.5+sideX*sign*1.1+forwardX*1.05,c.player.getY(),base.getZ()+.5+sideZ*sign*1.1+forwardZ*1.05);
-            if(!clearWalk(c,new Vec3d(c.player.getX(),c.player.getY(),c.player.getZ()),first) || !clearWalk(c,first,second))continue;
-            double score=Math.hypot(first.x-c.player.getX(),first.z-c.player.getZ())+Math.hypot(second.x-tx,second.z-tz);
-            if(score<bestScore){bestScore=score;best=List.of(first,second);}
-        }
-        if(best==null){movingBypass=false;failure="NO_CLEAR_BYPASS";event(log,"BYPASS_FAILED",Map.of("base",pos(base)));return;}
-        corners=best;corner=0;bypassAge=c.player.age;movingBypass=true;event(log,"BYPASS_STARTED",Map.of("waypoints",corners.stream().map(p->List.of(p.x,p.y,p.z)).toList()));
-    }
-    private ArrowEvasionExperiment.Control bypass(MinecraftClient c,Consumer<Map<String,Object>> log){
-        if(c.player.age-bypassAge>50){movingBypass=false;failure="BYPASS_TIMEOUT";event(log,"BYPASS_FAILED",Map.of("reason",failure));return null;}
-        if(corner>=corners.size()){movingBypass=false;event(log,"CHASE_RESUMED",Map.of());return null;}
-        Vec3d point=corners.get(corner);double dx=point.x-c.player.getX(),dz=point.z-c.player.getZ(),d=Math.hypot(dx,dz);
-        if(d<.18){corner++;return held();}
-        return new ArrowEvasionExperiment.Control(dx/d*Math.min(1,d/.35),dz/d*Math.min(1,d/.35),false);
-    }
-    private static boolean clearWalk(MinecraftClient c,Vec3d from,Vec3d to){
-        int steps=Math.max(1,(int)Math.ceil(Math.hypot(to.x-from.x,to.z-from.z)/.1));
-        for(int n=0;n<=steps;n++){
-            double t=(double)n/steps,x=from.x+(to.x-from.x)*t,z=from.z+(to.z-from.z)*t;
-            for(int bx=(int)Math.floor(x-.31);bx<=(int)Math.floor(x+.31);bx++)for(int bz=(int)Math.floor(z-.31);bz<=(int)Math.floor(z+.31);bz++)for(int by=(int)Math.floor(from.y);by<Math.ceil(from.y+1.8);by++)
-                if(c.world.getBlockState(new BlockPos(bx,by,bz)).getBlock()!=Blocks.AIR)return false;
-        }
-        return true;
-    }
     private void reject(String reason){rejected.merge(reason,1,Integer::sum);}
-    private void cancel(MinecraftClient c,Consumer<Map<String,Object>> log,String reason){failure=reason;event(log,"GUARD_FAILED",Map.of("reason",reason,"phase",phase));pending=null;choice=null;phase="WAIT_PROJECTILE";if(base!=null && c.world.getBlockState(base).getBlock()==Blocks.COBBLESTONE)beginBypass(c,log);}
-    private static ArrowEvasionExperiment.Control held(){return new ArrowEvasionExperiment.Control(0,0,false);}
+    private void cancel(MinecraftClient c,Consumer<Map<String,Object>> log,String reason){failure=reason;event(log,"GUARD_FAILED",Map.of("reason",reason,"phase",phase));terrainRevision++;pending=null;choice=null;phase="WAIT_PROJECTILE";ProjectileFusion.invalidateTerrain();}
     private static List<Integer> pos(BlockPos p){return List.of(p.getX(),p.getY(),p.getZ());}
     private static void event(Consumer<Map<String,Object>> log,String kind,Map<String,Object> data){Map<String,Object> row=new LinkedHashMap<>(data);row.put("kind",kind);log.accept(row);}
-    public Map<String,Object> summary(){return Map.of("phase",phase,"requests",requests,"confirmed",confirmed,"serverReceipts",receipts,"nativeIntercept",intercepted,"failure",failure,"base",base==null?List.of():pos(base),"rejected",Map.copyOf(rejected));}
-    @Override public void close(){closed=true;if(active==this)active=null;}
+    public Map<String,Object> summary(){return Map.of("phase",phase,"requests",requests,"confirmed",confirmed,"serverReceipts",receipts,"nativeIntercept",intercepted,"failure",failure,"base",base==null?List.of():pos(base),"rejected",Map.copyOf(rejected),"unconfirmed",unconfirmed.size(),"watching",watching.size());}
+    @Override public void close(){closed=true;watching.clear();unconfirmed.clear();if(active==this)active=null;}
 }

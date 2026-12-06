@@ -24,6 +24,7 @@ import net.minecraft.client.gui.screen.GameMenuScreen;
 import net.minecraft.client.input.Input;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.mob.MobEntity;
+import net.minecraft.entity.effect.StatusEffects;
 import net.minecraft.network.packet.c2s.play.ClientCommandC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
 import net.minecraft.util.Hand;
@@ -66,6 +67,7 @@ public final class ThreatNavigationExperiment implements AutoCloseable {
     private MotionPlan plan;
     private MotionSequence sequence;
     private MixedThreatController combat;
+    private Map<String,Object> lastCombatSummary=Map.of();
     private ThreatAwareFusionAgent.Stats prediction=new ThreatAwareFusionAgent.Stats();
     private MobAvoidance.Policy plannedPolicy;
     private int searches,replans,engagements,attacks,limitedSearches,searchFailures,quietAge=-1;
@@ -206,17 +208,24 @@ public final class ThreatNavigationExperiment implements AutoCloseable {
         if(combat==null || !phase.equals("FIGHT") || client.player.age-observedAge>4)return;
         if(eligible().isEmpty()){
             if(quietAge<0)quietAge=client.player.age;
-            if(client.player.age-quietAge>=4){combat.close();combat=null;replan("THREATS_CLEARED_RESUME_ORIGINAL_GOAL");}return;
+            if(client.player.age-quietAge>=4){lastCombatSummary=combat.summary();combat.close();combat=null;replan("THREATS_CLEARED_RESUME_ORIGINAL_GOAL");}return;
         }
         quietAge=-1;var target=combat.attackTarget();if(target==null || client.player.getAttackCooldownProgress(.5f)<.99)return;
         Entity entity=client.world.getEntityById(target.entityId());if(entity==null)return;
-        double dx=target.x()-client.player.getX(),dz=target.z()-client.player.getZ();boolean pull=MixedThreatController.ranged(target) && target.health()>9 && Math.hypot(dx,dz)>.8;
+        double dx=target.x()-client.player.getX(),dz=target.z()-client.player.getZ();boolean pull=MixedThreatController.ranged(target) && Math.hypot(dx,dz)>.8;
         float yaw=(float)Math.toDegrees(Math.atan2(-dx,dz))+(pull?180:0);client.player.yaw=yaw;client.player.pitch=0;
         client.getNetworkHandler().sendPacket(new PlayerMoveC2SPacket.LookOnly(yaw,0,client.player.isOnGround()));
         client.player.setSprinting(pull);client.getNetworkHandler().sendPacket(new ClientCommandC2SPacket(client.player,pull?ClientCommandC2SPacket.Mode.START_SPRINTING:ClientCommandC2SPacket.Mode.STOP_SPRINTING));
+        var attack=new LinkedHashMap<String,Object>();List<String> blockers=new ArrayList<>();
+        if(pull)blockers.add("SPRINT_PULL");if(client.player.isOnGround())blockers.add("ON_GROUND");if(client.player.fallDistance<=0)blockers.add("NO_FALL_DISTANCE");
+        if(client.player.isTouchingWater())blockers.add("WATER");if(client.player.isClimbing())blockers.add("CLIMBING");if(client.player.hasVehicle())blockers.add("RIDING");if(client.player.hasStatusEffect(StatusEffects.BLINDNESS))blockers.add("BLINDNESS");
+        attack.put("kind","THREAT_ATTACK");attack.put("target",target.id().toString());attack.put("group",target.group());attack.put("intent",pull?"REVERSE_SPRINT_KNOCKBACK":"FULL_COOLDOWN_IMMEDIATE");
+        attack.put("criticalWaitPolicy","NOT_ENABLED_IN_NAVIGATION");attack.put("clientCritEligible",blockers.isEmpty());attack.put("clientCritBlockers",List.copyOf(blockers));
+        attack.put("age",client.player.age);attack.put("observedTick",observedTick);attack.put("targetHealth",target.health());attack.put("cooldownBefore",client.player.getAttackCooldownProgress(.5f));
+        attack.put("fallDistance",client.player.fallDistance);attack.put("onGround",client.player.isOnGround());attack.put("sprintingAtSend",client.player.isSprinting());attack.put("verticalVelocity",client.player.getVelocity().y);
         client.interactionManager.attackEntity(client.player,entity);client.player.swingHand(Hand.MAIN_HAND);combat.attackSent(target,observedTick);attacks++;
         client.player.setSprinting(false);client.getNetworkHandler().sendPacket(new ClientCommandC2SPacket(client.player,ClientCommandC2SPacket.Mode.STOP_SPRINTING));
-        log.accept(Map.of("kind","THREAT_ATTACK","target",target.id().toString(),"group",target.group()));
+        log.accept(Map.copyOf(attack));
     }
     private final class RouteInput extends Input {
         @Override public void tick(boolean slow){
@@ -276,8 +285,8 @@ public final class ThreatNavigationExperiment implements AutoCloseable {
     private void fail(String reason){failure=reason;phase="FAILED";releasePause();log.accept(Map.of("kind","THREAT_NAVIGATION_FAILED","reason",reason));}
     public Map<String,Object> damageDump(){
         var p=client.player;Box b=p.getBoundingBox();Vec3d v=p.getVelocity();
-        Map<String,Object> dump=new LinkedHashMap<>(Map.of("phase",phase,"position",List.of(p.getX(),p.getY(),p.getZ()),"velocity",List.of(v.x,v.y,v.z),"look",List.of(p.yaw,p.pitch),"box",List.of(b.minX,b.minY,b.minZ,b.maxX,b.maxY,b.maxZ),"planIndex",sequence==null?-1:sequence.index(),"goal",List.of(goal.x(),goal.y(),goal.z()),"policy",Map.of("revision",MobAvoidance.snapshot().revision(),"enabled",MobAvoidance.isEnabled(),"exemptions",MobAvoidance.snapshot().exemptions().stream().map(Object::toString).toList()),"enemies",enemies().stream().map(e->Map.of("id",e.id().toString(),"position",List.of(e.x(),e.y(),e.z()),"releaseTicks",e.bowReleaseTicks(),"targeting",e.targetingPlayer())).toList(),"projectiles",ProjectileFusion.visible(client).stream().map(t->Map.of("id",t.track().entity().getUuid().toString(),"danger",t.dangerous(),"hitInTicks",Double.isFinite(t.hitTick())?t.hitTick():-1)).toList()));dump.put("recentInputs",List.copyOf(recentInputs));dump.put("handoffSafeTicks",clearDodgeFrames);return dump;
+        Map<String,Object> dump=new LinkedHashMap<>(Map.of("phase",phase,"position",List.of(p.getX(),p.getY(),p.getZ()),"velocity",List.of(v.x,v.y,v.z),"look",List.of(p.yaw,p.pitch),"box",List.of(b.minX,b.minY,b.minZ,b.maxX,b.maxY,b.maxZ),"planIndex",sequence==null?-1:sequence.index(),"goal",List.of(goal.x(),goal.y(),goal.z()),"policy",Map.of("revision",MobAvoidance.snapshot().revision(),"enabled",MobAvoidance.isEnabled(),"exemptions",MobAvoidance.snapshot().exemptions().stream().map(Object::toString).toList()),"enemies",enemies().stream().map(e->Map.of("id",e.id().toString(),"position",List.of(e.x(),e.y(),e.z()),"releaseTicks",e.bowReleaseTicks(),"targeting",e.targetingPlayer())).toList(),"projectiles",ProjectileFusion.visible(client).stream().map(t->Map.of("id",t.track().entity().getUuid().toString(),"danger",t.dangerous(),"hitInTicks",Double.isFinite(t.hitTick())?t.hitTick():-1)).toList()));dump.put("recentInputs",List.copyOf(recentInputs));dump.put("handoffSafeTicks",clearDodgeFrames);dump.put("combat",combat==null?lastCombatSummary:combat.summary());return dump;
     }
-    public Map<String,Object> summary(){return Map.of("phase",phase,"failure",failure,"searches",searches,"replans",replans,"engagements",engagements,"attacks",attacks,"limitedSearches",limitedSearches,"predictions",prediction.values());}
+    public Map<String,Object> summary(){return Map.of("phase",phase,"failure",failure,"searches",searches,"replans",replans,"engagements",engagements,"attacks",attacks,"limitedSearches",limitedSearches,"predictions",prediction.values(),"combat",combat==null?lastCombatSummary:combat.summary());}
     @Override public void close(){if(closed)return;closed=true;releasePause();if(combat!=null)combat.close();if(client.player!=null && client.player.input==owned){client.player.setSprinting(false);client.options.keySprint.setPressed(false);client.player.input=saved;}client.options.autoJump=autoJump;if(active==this)active=null;MotionDebug.finish(null);}
 }

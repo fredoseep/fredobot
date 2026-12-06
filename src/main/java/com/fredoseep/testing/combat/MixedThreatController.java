@@ -2,6 +2,8 @@ package com.fredoseep.testing.combat;
 
 import com.fredoseep.mixin.MotionClientAccess;
 import com.fredoseep.combat.MobPrediction;
+import com.fredoseep.combat.ProjectileFusion;
+import com.fredoseep.motion.sim.FusionWorld;
 import net.minecraft.entity.mob.MobEntity;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.input.Input;
@@ -34,7 +36,7 @@ public final class MixedThreatController implements AutoCloseable {
     private final ArrowBlockGuard guard;
     private Enemy focus;
     private long observedTick=-1;
-    private int validUntil=-1,switches,maxThreats;
+    private int validUntil=-1,switches,maxThreats,lastInputAge=-1,lastGuardRevision=-1;
     private boolean enabled,closed;
     private List<Enemy> active=List.of();
     private Set<UUID> loggedActive=Set.of();
@@ -103,23 +105,42 @@ public final class MixedThreatController implements AutoCloseable {
     }
     private double distance(Enemy e){return Math.sqrt(sq(e.x()-player.getX())+sq(e.y()-player.getY())+sq(e.z()-player.getZ()));}
     public void attackSent(Enemy enemy,long tick){
-        if(focus!=null && focus.id().equals(enemy.id())){servo.attackSent(tick);if(ranged(enemy) && enemy.health()>9)jump.attackSent(tick,player.age,enemy.health());}
+        if(focus!=null && focus.id().equals(enemy.id())){servo.attackSent(tick);if(ranged(enemy))jump.attackSent(tick,player.age,enemy.health());}
+    }
+    private void preparePrediction(){
+        if(guard==null)return;
+        if(lastGuardRevision!=guard.terrainRevision()){predictor.invalidateTerrain();lastGuardRevision=guard.terrainRevision();}
+        // Player movement uses the local collision shape; ballistics ignore unconfirmed
+        // cover until the server ACK. Keep these two views separate.
+        FusionWorld.in(client.world,guard.unconfirmedBlocks(),()->{ProjectileFusion.invalidateTerrain();ProjectileFusion.tracks(client);return null;});
     }
     private final class OwnedInput extends Input {
         @Override public void tick(boolean slow){
+            if(player.age==lastInputAge)return;lastInputAge=player.age;
             movementForward=movementSideways=0;pressingForward=pressingBack=pressingLeft=pressingRight=jumping=sneaking=false;
-            player.setSprinting(false);((MotionClientAccess)(Object)player).fredobot$setSprintWindow(0);
+            player.setSprinting(false);client.options.keySprint.setPressed(false);((MotionClientAccess)(Object)player).fredobot$setSprintWindow(0);
             if(closed || !enabled || player.age>validUntil )return;
             double tx=focus!=null && ranged(focus)?focus.x():player.getX(),tz=focus!=null && ranged(focus)?focus.z():player.getZ();
             ContactFollowServo.Command base=focus!=null && ranged(focus)?servo.command(player.age,player.getX(),player.getZ(),player.getVelocity().x,player.getVelocity().z,player.isOnGround()):new ContactFollowServo.Command(0,0);
-            predictor.observePursuit(base.x(),base.z());ArrowEvasionExperiment.Control control=guard==null?null:guard.update(client,tx,tz,log);
-            if(control==null || guard!=null && guard.bypassing()){
-                ArrowEvasionExperiment.Control avoidance=predictor.update(client,tx,tz,log);if(avoidance!=null)control=avoidance;
-            }
-            double dx=control==null?base.x():control.x(),dz=control==null?base.z():control.z(),yaw=Math.toRadians(player.yaw);
+            predictor.observePursuit(base.x(),base.z());
+            ArrowEvasionExperiment.Control control;
+            try{
+                preparePrediction();control=predictor.update(client,tx,tz,log);
+                if(control==null)control=new ArrowEvasionExperiment.Control(base.x(),base.z(),focus!=null && jump.input(player.age,player.isOnGround(),true,true));
+                if(guard!=null){
+                    int before=guard.terrainRevision();guard.update(client,ArrowEvasionExperiment.movementPath(client,control),log);
+                    if(guard.terrainRevision()!=before){
+                        preparePrediction();var revised=predictor.update(client,tx,tz,log);
+                        if(revised!=null)control=revised;
+                        // A changed block may obstruct even an otherwise threat-free pursuit.
+                        ArrowEvasionExperiment.movementPath(client,control);
+                    }
+                }
+            }catch(IllegalArgumentException invalid){log.accept(Map.of("kind","COMBAT_MOVEMENT_REJECTED","age",player.age,"reason",invalid.toString()));return;}
+            double dx=control.x(),dz=control.z(),yaw=Math.toRadians(player.yaw);
             movementForward=(float)(-dx*Math.sin(yaw)+dz*Math.cos(yaw));movementSideways=(float)(dx*Math.cos(yaw)+dz*Math.sin(yaw));
             pressingForward=movementForward>.01;pressingBack=movementForward<-.01;pressingLeft=movementSideways>.01;pressingRight=movementSideways<-.01;
-            jumping=control!=null?control.jump():focus!=null && jump.input(player.age,player.isOnGround(),true,true);
+            jumping=control.jump();
             if(slow){movementForward*=.3f;movementSideways*=.3f;}
         }
     }
