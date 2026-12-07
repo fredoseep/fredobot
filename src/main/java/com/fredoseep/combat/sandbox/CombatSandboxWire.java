@@ -30,7 +30,7 @@ public final class CombatSandboxWire {
     }
     public static Map<String,Object> read(InputStream stream)throws IOException{
         DataInputStream in=new DataInputStream(stream);int length=in.readInt();
-        if(length<1 || length>MAX_BYTES)throw new IOException("WIRE_FRAME_LIMIT");
+        if(length<1 || length>MAX_BYTES)throw new IOException("WIRE_FRAME_LIMIT length="+length+" headerHex="+Integer.toHexString(length)+" max="+MAX_BYTES);
         byte[] bytes=in.readNBytes(length);if(bytes.length!=length)throw new IOException("WIRE_FRAME_TRUNCATED");
         DataInputStream frame=new DataInputStream(new ByteArrayInputStream(bytes));Object value=decode(frame,0,new int[1]);
         if(frame.available()!=0 || !(value instanceof Map<?,?>))throw new IOException("WIRE_INVALID_ROOT_OR_TRAILING_DATA");

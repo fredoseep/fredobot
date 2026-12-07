@@ -8,6 +8,9 @@ import java.util.Set;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -26,29 +29,48 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Owns a separate JVM. All blocking process I/O runs off the Minecraft client/server thread.
  * A worker can validate multiple snapshots sequentially; timeout/failure closes it permanently. */
 public final class CombatShadowWorker implements AutoCloseable {
+    public static final int NATIVE_REQUEST_TIMEOUT_SECONDS=120;
     private final Path runDirectory;
     private final Map<String,Object> nativeLaunch;
     private final ExecutorService io=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"fredobot-shadow-io");t.setDaemon(true);return t;});
     private final AtomicBoolean busy=new AtomicBoolean();
     private Process process;
     private Path ownedWorldRoot;
+    private Path replyFile;
     private volatile boolean closed;
     public CombatShadowWorker(Path runDirectory){this(runDirectory,null);}
     public CombatShadowWorker(Path runDirectory,Map<String,Object> nativeLaunch){this.runDirectory=runDirectory.toAbsolutePath();this.nativeLaunch=nativeLaunch;}
     public CompletableFuture<Map<String,Object>> analyze(Map<String,Object> snapshot){
         if(closed)return CompletableFuture.failedFuture(new IOException("SHADOW_CLOSED"));
         if(!busy.compareAndSet(false,true))return CompletableFuture.failedFuture(new IOException("SHADOW_BUSY"));
+        String requestId=UUID.randomUUID().toString();long started=System.nanoTime();int timeoutSeconds=nativeLaunch==null?8:NATIVE_REQUEST_TIMEOUT_SECONDS;
         CompletableFuture<Map<String,Object>> work;
         try{work=CompletableFuture.supplyAsync(()->{
             try{
-                Process worker=ensureStarted();String id=UUID.randomUUID().toString(),hash=CombatSnapshotIO.hash(snapshot);
+                Process worker=ensureStarted();String id=requestId,hash=CombatSnapshotIO.hash(snapshot);
                 Map<String,Object> request=new LinkedHashMap<>(Map.of("protocol",1,"operation","ANALYZE","id",id,"snapshot",snapshot,"expectedHash",hash));
                 if(nativeLaunch!=null)request.put("nativeLaunch",nativeLaunch);
                 CombatSandboxWire.write(worker.getOutputStream(),request);
-                Map<String,Object> reply=CombatSandboxWire.read(worker.getInputStream());verify(reply,id,hash,snapshot,worker.pid());return reply;
-            }catch(Exception error){throw new CompletionException(error);}
+                Map<String,Object> reply=nativeLaunch==null?CombatSandboxWire.read(worker.getInputStream()):awaitNativeReply(worker);verify(reply,id,hash,snapshot,worker.pid());return reply;
+            }catch(Exception error){if(nativeLaunch!=null && error instanceof IOException)throw new CompletionException(nativeIoFailure(requestId,error));throw new CompletionException(error);}
         },io);}catch(RuntimeException error){busy.set(false);return CompletableFuture.failedFuture(error);}
-        return work.orTimeout(nativeLaunch==null?8:45,TimeUnit.SECONDS).whenComplete((result,error)->{if(error!=null)close();busy.set(false);});
+        return work.orTimeout(timeoutSeconds,TimeUnit.SECONDS).handle((result,error)->{
+            if(error==null)return result;Throwable cause=error;while(cause instanceof CompletionException && cause.getCause()!=null)cause=cause.getCause();
+            if(cause instanceof TimeoutException)throw new CompletionException(timeoutFailure(requestId,timeoutSeconds,started));
+            throw new CompletionException(cause);
+        }).whenComplete((result,error)->{if(error!=null)close();busy.set(false);});
+    }
+    /** Read at most 32 KiB, and never attribute a previous request's stage to this timeout. */
+    private IOException timeoutFailure(String requestId,int budgetSeconds,long started){
+        return new IOException("SHADOW_WORKER_TIMEOUT budgetSeconds="+budgetSeconds+" elapsedMs="+TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started)+" "+requestPhase(requestId));
+    }
+    private String requestPhase(String requestId){
+        Path log=runDirectory.resolve("logs/fredobot-sandbox/"+(nativeLaunch==null?"worker-latest.log":"native-worker-latest.log"));String last="NO_STAGE_FOR_CURRENT_REQUEST";
+        try(RandomAccessFile file=new RandomAccessFile(log.toFile(),"r")){
+            int count=(int)Math.min(file.length(),32768);byte[] bytes=new byte[count];file.seek(file.length()-count);file.readFully(bytes);
+            for(String line:new String(bytes,StandardCharsets.UTF_8).split("\\R"))if(line.contains("[FredoShadowPhase]") && line.contains("id="+requestId+" "))last=line.substring(line.indexOf("[FredoShadowPhase]"));
+        }catch(IOException unreadable){last+=" logRead="+unreadable.getClass().getSimpleName();}
+        return "lastPhase={"+last+"} log="+log;
     }
     private synchronized Process ensureStarted()throws Exception{
         if(closed)throw new IOException("SHADOW_CLOSED");if(process!=null)return process;
@@ -67,8 +89,16 @@ public final class CombatShadowWorker implements AutoCloseable {
         Path working=runDirectory;
         if(nativeLaunch!=null){
             working=runDirectory.resolve("fredobot-sandbox/native-runtime");Files.createDirectories(working);
+            // Graal/JVMCI-compiled stream code crashed the owned child VM (SIGSEGV).
+            // Change only this worker; do not modify the game's launch configuration.
+            command.add("-XX:+UnlockExperimentalVMOptions");command.add("-XX:-UseJVMCICompiler");
+            command.add("-XX:-CreateCoredumpOnCrash");
+            Path fatalLog=logs.resolve("native-jvm-error.log");Files.deleteIfExists(fatalLog);
+            command.add("-XX:ErrorFile="+fatalLog);
+
             Path worldRoots=working.resolve("worlds");Files.createDirectories(worldRoots);ownedWorldRoot=Files.createTempDirectory(worldRoots,"worker-");
             command.add("-Dfredobot.shadow.worldRoot="+ownedWorldRoot);
+            replyFile=ownedWorldRoot.resolve("reply.frame");command.add("-Dfredobot.shadow.replyFile="+replyFile);
             command.add("--add-opens=java.base/java.util=ALL-UNNAMED");
             command.add(ReadOnlyPredicateComposition.VM_ARGUMENT);
             command.add("-Dfredobot.shadow.native=true");command.add("-Djava.awt.headless=true");
@@ -82,11 +112,30 @@ public final class CombatShadowWorker implements AutoCloseable {
         ProcessBuilder builder=new ProcessBuilder(command);
         // Ignore inherited JVM injection options; native bootstrap will need an explicit launch manifest.
         builder.environment().remove("JAVA_TOOL_OPTIONS");builder.environment().remove("JDK_JAVA_OPTIONS");builder.environment().remove("_JAVA_OPTIONS");
-        builder.directory(working.toFile());builder.redirectError(logs.resolve(nativeLaunch==null?"worker-latest.log":"native-worker-latest.log").toFile());process=builder.start();return process;
+        if(nativeLaunch!=null)builder.redirectErrorStream(true).redirectOutput(logs.resolve("native-worker-latest.log").toFile());
+        else builder.redirectError(logs.resolve("worker-latest.log").toFile());
+        builder.directory(working.toFile());process=builder.start();return process;
+    }
+    private Map<String,Object> awaitNativeReply(Process worker)throws Exception{
+        while(!Files.isRegularFile(replyFile)){
+            if(!worker.isAlive())throw new IOException("SHADOW_WORKER_EXITED exitCode="+worker.exitValue());
+            if(closed || Thread.currentThread().isInterrupted())throw new IOException("SHADOW_WORKER_CLOSED_WAITING_REPLY");
+            Thread.sleep(10);
+        }
+        // The writer publishes only a complete bounded frame, then the parent consumes it once.
+        try(var input=Files.newInputStream(replyFile)){Map<String,Object> reply=CombatSandboxWire.read(input);if(input.read()!=-1)throw new IOException("SHADOW_REPLY_TRAILING_BYTES");return reply;}
+        finally{Files.deleteIfExists(replyFile);}
+    }
+    private IOException nativeIoFailure(String id,Exception cause){
+        String exit=process==null?"NOT_STARTED":process.isAlive()?"RUNNING":Integer.toString(process.exitValue());
+        String phase=requestPhase(id);
+        Path log=runDirectory.resolve("logs/fredobot-sandbox/native-worker-latest.log");String tail="";
+        try(RandomAccessFile file=new RandomAccessFile(log.toFile(),"r")){int length=(int)Math.min(4096,file.length());byte[] bytes=new byte[length];file.seek(file.length()-length);file.readFully(bytes);tail=new String(bytes,StandardCharsets.UTF_8).replace('\n',' ').replace('\r',' ');}catch(IOException ignored){}
+        return new IOException("SHADOW_NATIVE_IO_ERROR request="+id+" exitCode="+exit+" cause={"+cause+"} diagnostics={"+phase+"} logTail={"+tail+"}",cause);
     }
     private void verify(Map<String,Object> reply,String id,String hash,Map<String,Object> snapshot,long pid)throws IOException{
         if(!(reply.get("protocol") instanceof Number protocol) || protocol.longValue()!=1 || !id.equals(reply.get("id")))throw new IOException("SHADOW_RESPONSE_MISMATCH");
-        if(!(nativeLaunch==null?"WORKER_SNAPSHOT_VALIDATED":"SHADOW_ARROW_IMPACT_VALIDATED").equals(reply.get("status")))throw new IOException("SHADOW_WORKER_ERROR "+reply.get("error"));
+        if(!(nativeLaunch==null?"WORKER_SNAPSHOT_VALIDATED":"SHADOW_OBSERVED_MOB_SEQUENCE_VALIDATED").equals(reply.get("status")))throw new IOException("SHADOW_WORKER_ERROR "+reply.get("error"));
         if(!hash.equals(reply.get("snapshotHash")) || !(reply.get("workerPid") instanceof Number workerPid) || workerPid.longValue()!=pid || pid==ProcessHandle.current().pid())throw new IOException("SHADOW_IDENTITY_OR_HASH_MISMATCH");
         if(!(reply.get("actorCount") instanceof Number count) || !(snapshot.get("actors") instanceof List<?> actors) || count.longValue()!=actors.size() || !(reply.get("worldTick") instanceof Number tick) || !(snapshot.get("worldTick") instanceof Number expectedTick) || tick.longValue()!=expectedTick.longValue())throw new IOException("SHADOW_SNAPSHOT_METADATA_MISMATCH");
         if(!Boolean.valueOf(nativeLaunch!=null).equals(reply.get("nativeRuntimeLoaded")) || !Boolean.FALSE.equals(reply.get("nativeReplayReady")))throw new IOException("SHADOW_UNEXPECTED_NATIVE_STATUS");
@@ -101,6 +150,7 @@ public final class CombatShadowWorker implements AutoCloseable {
             if(!(indexReport.get("serverPlayerCount") instanceof Number indexedPlayers) || indexedPlayers.longValue()!=expectedPlayers || !(actorReport.get("serverPlayerCount") instanceof Number restoredPlayers) || restoredPlayers.longValue()!=expectedPlayers || !(actorReport.get("playerProxyCount") instanceof Number proxies) || proxies.intValue()!=0 || !CombatSnapshotIO.hash(indexReport).equals(reply.get("actorIndexReportHash")) || !Boolean.TRUE.equals(indexReport.get("registeredInWorld")) || !Boolean.TRUE.equals(indexReport.get("cleanupVerified")) || !Boolean.TRUE.equals(indexReport.get("entityRefQueriesVerified")) || !Boolean.TRUE.equals(indexReport.get("uuidQueriesVerified")) || !Boolean.TRUE.equals(indexReport.get("entityIdQueriesVerified")) || !Boolean.TRUE.equals(indexReport.get("spatialQueriesVerified")) || !Boolean.TRUE.equals(indexReport.get("playerManagerQueriesVerified")) || !Boolean.FALSE.equals(indexReport.get("networkChannelPresent")) || !Boolean.TRUE.equals(indexReport.get("outboundPacketSink")) || !actorReport.get("projectionHash").equals(indexReport.get("projectionHash")) || !(indexReport.get("actorCount") instanceof Number indexed) || indexed.intValue()!=actors.size() || !(indexReport.get("restoredActorTicks") instanceof Number indexTicks) || indexTicks.intValue()!=0)throw new IOException("SHADOW_ACTOR_INDEX_REPORT_MISMATCH");
             Map<String,Object> callbackContract=castMap(castMap(reply.get("worldReport")).get("callbackContractReport"));
             if(!Boolean.TRUE.equals(callbackContract.get("fixtureOnly")) || !Boolean.TRUE.equals(callbackContract.get("vanillaContractsVerified")) || !Boolean.FALSE.equals(callbackContract.get("sourceCallbackSemanticsVerified")) || !(callbackContract.get("fixtureCallbackCalls") instanceof Number fixtureCalls) || fixtureCalls.intValue()!=14 || !(callbackContract.get("profilerSuppliersChecked") instanceof Number profilerCount) || profilerCount.intValue()!=2 || !(callbackContract.get("sourceCallbacksExecuted") instanceof Number sourceCalls) || sourceCalls.intValue()!=0 || !(callbackContract.get("restoredActorTicks") instanceof Number fixtureTicks) || fixtureTicks.intValue()!=0)throw new IOException("SHADOW_CALLBACK_CONTRACT_REPORT_MISMATCH");
+            verifyMovementReport(reply,snapshot);
             verifyArrowImpactReport(reply,snapshot);
             verifyArrowStepReport(reply,snapshot);
             verifyArrowLaunchReport(reply,snapshot);
@@ -160,13 +210,34 @@ public final class CombatShadowWorker implements AutoCloseable {
         }
         if(!CombatSnapshotIO.hash(castMap(snapshot.get("bindingAudit"))).equals(reply.get("bindingAuditHash")) || !reply.get("bindingAuditHash").equals(CombatSnapshotIO.hash(castMap(reply.get("bindingAudit")))))throw new IOException("SHADOW_BINDING_AUDIT_MISMATCH");
     }
+    private static void verifyMovementReport(Map<String,Object> reply,Map<String,Object> snapshot)throws IOException{
+        Map<String,Object> observedExpected=CombatObservedMobReport.expected(snapshot.get("observedMobTrace") instanceof Map<?,?> raw?castMap(raw):CombatObservedMobReport.empty()),observedActual=castMap(reply.get("observedMobReport"));if(!CombatSnapshotIO.hash(observedExpected).equals(CombatSnapshotIO.hash(observedActual)) || !CombatSnapshotIO.hash(observedActual).equals(reply.get("observedMobReportHash")))throw new IOException("SHADOW_OBSERVED_MOB_REPORT_MISMATCH");
+
+        Map<String,Object> coupled=castMap(reply.get("coupledTrialReport"));try{CombatCoupledContract.verify(coupled);}catch(RuntimeException invalid){throw new IOException("SHADOW_COUPLED_TRIAL_REPORT_MISMATCH",invalid);}if(!CombatSnapshotIO.hash(coupled).equals(reply.get("coupledTrialReportHash")))throw new IOException("SHADOW_COUPLED_TRIAL_REPORT_HASH");
+
+        Map<String,Object> chainExpected=CombatMovementChain.expected(snapshot.get("movement") instanceof Map<?,?> journal?castMap(journal):CombatMovementReport.empty()),chainActual=castMap(reply.get("movementChainReport"));if(!CombatSnapshotIO.hash(chainExpected).equals(CombatSnapshotIO.hash(chainActual)) || !CombatSnapshotIO.hash(chainActual).equals(reply.get("movementChainReportHash")))throw new IOException("SHADOW_MOVEMENT_CHAIN_REPORT_MISMATCH");
+
+        Map<String,Object> expected=CombatMovementReport.expected(snapshot.get("movement") instanceof Map<?,?> journal?castMap(journal):CombatMovementReport.empty()),actual=castMap(reply.get("movementReport"));if(!CombatSnapshotIO.hash(expected).equals(CombatSnapshotIO.hash(actual)) || !CombatSnapshotIO.hash(actual).equals(reply.get("movementReportHash")))throw new IOException("SHADOW_MOVEMENT_REPORT_MISMATCH");
+    }
     private static void verifyArrowImpactReport(Map<String,Object> reply,Map<String,Object> snapshot)throws IOException{
         Map<String,Object> report=castMap(reply.get("arrowImpactReport"));List<Object> expected=new ArrayList<>();
         if(snapshot.get("arrowImpacts") instanceof Map<?,?> journal && journal.get("samples") instanceof List<?> samples)for(Object raw:samples){Map<String,Object> sample=castMap(raw);expected.add(CombatImpactOutcome.row(sample));}
         List<String> cases=expected.stream().map(v->(String)((Map<?,?>)v).get("case")).sorted().toList();
-        if(!CombatSnapshotIO.hash(report).equals(reply.get("arrowImpactReportHash")) || !"fredobot-arrow-impact-replay/1".equals(report.get("schema")) || !"OBSERVED_NONLETHAL_SKELETON_IMPACT_METHOD".equals(report.get("scope")) || integer(report,"sampleCount")!=expected.size() || integer(report,"nativeImpactCalls")!=expected.size() || !cases.equals(report.get("cases")) || cases.stream().distinct().count()!=cases.size() || !CombatSnapshotIO.hash(Map.of("samples",expected)).equals(report.get("projectionHash")) || !CombatSnapshotIO.hash(Map.of("samples",expected)).equals(CombatSnapshotIO.hash(Map.of("samples",report.get("samples")))) || !Boolean.valueOf(!expected.isEmpty()).equals(report.get("sourceImpactCompared")))throw new IOException("SHADOW_ARROW_IMPACT_REPORT_MISMATCH");
+        if(!CombatSnapshotIO.hash(report).equals(reply.get("arrowImpactReportHash")) || !"fredobot-arrow-impact-replay/2".equals(report.get("schema")) || !"OBSERVED_NONLETHAL_SKELETON_AND_PLAYER_IMPACT_METHOD".equals(report.get("scope")) || integer(report,"sampleCount")!=expected.size() || integer(report,"nativeImpactCalls")!=expected.size() || !cases.equals(report.get("cases")) || cases.stream().distinct().count()!=cases.size() || !CombatSnapshotIO.hash(Map.of("samples",expected)).equals(report.get("projectionHash")) || !CombatSnapshotIO.hash(Map.of("samples",expected)).equals(CombatSnapshotIO.hash(Map.of("samples",report.get("samples")))) || !Boolean.valueOf(!expected.isEmpty()).equals(report.get("sourceImpactCompared")))throw new IOException("SHADOW_ARROW_IMPACT_REPORT_MISMATCH");
         if(!Boolean.TRUE.equals(report.get("stateAndRngVerified")) || !Boolean.TRUE.equals(report.get("damageAndKnockbackVerified")) || integer(report,"sourceObserverWrites")!=0 || integer(report,"sourceObserverRngDraws")!=0)throw new IOException("SHADOW_ARROW_IMPACT_VERIFICATION_MISMATCH");
-        for(String field:List.of("trajectoryCollisionSelectionReplayed","fullActorStateRestored","subsequentActorTicksReplayed","fullWorldTickCompared","nativeReplayReady"))if(!Boolean.FALSE.equals(report.get(field)))throw new IOException("SHADOW_ARROW_IMPACT_SCOPE_MISMATCH");
+        for(String field:List.of("trajectoryCollisionSelectionReplayed","fullActorStateRestored","sourceSubsequentActorTicksCompared","fullWorldTickCompared","nativeReplayReady"))if(!Boolean.FALSE.equals(report.get(field)))throw new IOException("SHADOW_ARROW_IMPACT_SCOPE_MISMATCH");
+        verifyContinuations(report,snapshot);
+
+    }
+    private static void verifyContinuations(Map<String,Object> report,Map<String,Object> snapshot)throws IOException{
+        Map<String,Map<String,Object>> players=new TreeMap<>();if(snapshot.get("arrowImpacts") instanceof Map<?,?> journal && journal.get("samples") instanceof List<?> samples)for(Object raw:samples){Map<String,Object> sample=castMap(raw);if("PLAYER".equals(castMap(castMap(sample.get("before")).get("target")).get("kind")))players.put((String)sample.get("case"),sample);}
+        if(!(report.get("continuations") instanceof List<?> traces) || traces.size()!=players.size() || integer(report,"continuationCount")!=players.size() || !Boolean.FALSE.equals(report.get("sourceFutureTicksCompared")))throw new IOException("SHADOW_CONTINUATION_COVERAGE_MISMATCH");Set<String> seen=new HashSet<>();
+        for(Object raw:traces){Map<String,Object> trace=castMap(raw);String name=(String)trace.get("case");Map<String,Object> source=players.get(name);
+            if(source==null || !seen.add(name) || !"fredobot-player-continuation/1".equals(trace.get("schema")) || !"SERVER_PLAYER_TICK_BASE_TICK_ZERO_INPUT_TRAVEL".equals(trace.get("schedule")) || !CombatSnapshotIO.hash(source).equals(trace.get("inputHash")) || !CombatSnapshotIO.hash(castMap(source.get("after"))).equals(trace.get("afterObservedImpactHash")) || integer(trace,"ticks")!=24 || integer(trace,"nativePlayerTickCalls")!=24 || integer(trace,"nativeBaseTickCalls")!=24 || integer(trace,"nativeTravelCalls")!=24 || integer(trace,"repeatImpactCalls")!=2 || !Boolean.FALSE.equals(trace.get("earlyHitAccepted")) || !Boolean.TRUE.equals(trace.get("lateHitAccepted")) || !Boolean.TRUE.equals(trace.get("shotInputRngReusedFromObservedSample")))throw new IOException("SHADOW_CONTINUATION_REPORT_MISMATCH");
+            if(!(trace.get("steps") instanceof List<?> steps) || steps.size()!=24 || !CombatSnapshotIO.hash(Map.of("steps",steps)).equals(trace.get("traceHash")))throw new IOException("SHADOW_CONTINUATION_TRACE_MISMATCH");
+            for(int i=0;i<steps.size();i++){Map<String,Object> step=castMap(steps.get(i));if(integer(step,"tick")!=i+1 || !(step.get("stateHash") instanceof String stateHash) || !stateHash.matches("[a-f0-9]{64}") || !(step.get("rngHash") instanceof String rngHash) || !rngHash.matches("[a-f0-9]{64}") || !(step.get("position") instanceof List<?> pos) || pos.size()!=3 || !(step.get("velocity") instanceof Map<?,?>))throw new IOException("SHADOW_CONTINUATION_STEP_MISMATCH");}
+            for(String field:List.of("clientMovementPacketsReplayed","sourceFutureTicksCompared","fullPlayerTickReplayed","fullWorldTickReplayed","futureShotRngPredicted","nativeReplayReady"))if(!Boolean.FALSE.equals(trace.get(field)))throw new IOException("SHADOW_CONTINUATION_SCOPE_MISMATCH");
+        }
     }
     private static void verifyArrowStepReport(Map<String,Object> reply,Map<String,Object> snapshot)throws IOException{
         Map<String,Object> report=castMap(reply.get("arrowStepReport"));List<Object> expected=new ArrayList<>();Set<String> owners=new HashSet<>();int blocks=0;

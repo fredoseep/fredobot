@@ -63,7 +63,7 @@ public final class CombatActorIndex implements AutoCloseable {
         if(failure!=null)throw failure;
         if(report!=null){Map<String,Object> complete=new LinkedHashMap<>(report);complete.put("cleanupVerified",true);report=Map.copyOf(complete);}
     }
-    @SuppressWarnings("unchecked")private static Map<UUID,ServerPlayerEntity> playerIndex(PlayerManager manager)throws Exception{
+    @SuppressWarnings("unchecked")static Map<UUID,ServerPlayerEntity> playerIndex(PlayerManager manager)throws Exception{
         List<Field> fields=List.of(PlayerManager.class.getDeclaredFields()).stream().filter(f->!Modifier.isStatic(f.getModifiers()) && Map.class.isAssignableFrom(f.getType()) && f.getGenericType() instanceof ParameterizedType t && t.getActualTypeArguments().length==2 && t.getActualTypeArguments()[0]==UUID.class && t.getActualTypeArguments()[1]==ServerPlayerEntity.class).toList();
         if(fields.size()!=1 || !fields.get(0).trySetAccessible())throw new IllegalStateException("SHADOW_PLAYER_INDEX_LAYOUT_UNSUPPORTED");return (Map<UUID,ServerPlayerEntity>)fields.get(0).get(manager);
     }

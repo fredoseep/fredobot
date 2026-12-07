@@ -7,7 +7,16 @@
     "CombatMobReadAccess",
     "CombatArrowLaunchReadProbe",
     "CombatArrowStepReadProbe",
-    "CombatArrowImpactReadProbe"
+    "CombatArrowImpactReadProbe",
+    "CombatMovementPacketReadProbe",
+    "CombatMovementCollisionReadProbe",
+    "CombatObservedMobReadProbe",
+    "CombatObservedTimeReadProbe",
+    "CombatObservedSpawnReadProbe",
+    "CombatObservedAttackFeedbackReadProbe",
+    "CombatPlayerLogicReadProbe",
+    "CombatPlayerExhaustionReadProbe",
+    "CombatPlayerNetworkTickReadProbe"
   ],
   "injectors": {
     "defaultRequire": 1
@@ -17,6 +26,8 @@
   },
   "client": [
     "MixinWorldRenderer",
+    "CombatClientTravelReadProbe",
+    "CombatClientVelocityReadProbe",
     "MixinGameMenuScreen",
     "MixinTreasureSeedProvider",
     "MixinTestClientPlayer",
@@ -42,6 +53,8 @@
     "MixinProjectileContact",
     "MixinTridentContact",
     "MixinClientArrowTiming",
-    "MixinBlockGuardAck"
+    "MixinBlockGuardAck",
+    "CombatClientSendReadProbe",
+    "CombatClientPacketReadProbe"
   ]
 }

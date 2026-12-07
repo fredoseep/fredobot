@@ -45,6 +45,7 @@ import net.minecraft.world.level.LevelProperties;
 import net.minecraft.world.level.ServerWorldProperties;
 import net.minecraft.world.level.storage.LevelStorage;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.fluid.FluidState;
 import java.io.IOException;
@@ -101,6 +102,12 @@ public final class CombatShadowServerWorld implements AutoCloseable {
             System.err.println("[FredoShadow] world bootstrap: create ServerWorld");
             world=new BoundedWorld(server,session,properties,new FlatChunkGenerator(flat));server.world=world;
             world.savingDisabled=true;world.setWeather(0,0,false,false);
+            installTerrain(terrain);
+        }catch(Exception | Error failure){try{close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;}
+    }
+    private void installTerrain(CombatShadowTerrain terrain){
+        int[] previous=world.bounds;world.bounds=null;
+        try{
             int[] b=terrain.bounds();
             // Only request chunks intersecting the snapshot. Internal vanilla generation dependencies
             // stay in this new void world, never in the real integrated server.
@@ -114,13 +121,18 @@ public final class CombatShadowServerWorld implements AutoCloseable {
             }
             for(int x=b[0]>>4;x<=b[3]>>4;x++)for(int z=b[2]>>4;z<=b[5]>>4;z++)Heightmap.populateHeightmaps(world.getChunk(x,z),EnumSet.of(Heightmap.Type.MOTION_BLOCKING,Heightmap.Type.MOTION_BLOCKING_NO_LEAVES,Heightmap.Type.OCEAN_FLOOR,Heightmap.Type.WORLD_SURFACE));
             world.bounds=b;
-        }catch(Exception | Error failure){try{close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;}
+        }catch(RuntimeException | Error failure){world.bounds=previous;throw failure;}
+    }
+    /** Update only the owned block view, never the continuous player's state. */
+    void installObservedMovementTerrain(Map<String,Object> sample){
+        if(!Boolean.getBoolean("fredobot.shadow.native") || closed || actorBases!=null)throw new IllegalStateException("MOVEMENT_CHAIN_TERRAIN_OWNERSHIP");installTerrain(CombatShadowTerrain.restore(sample));
     }
     public Map<String,Object> validate(CombatShadowTerrain expected)throws Exception{
         int[] b=expected.bounds();List<BlockState> observed=new ArrayList<>();for(int y=b[1];y<=b[4];y++)for(int z=b[2];z<=b[5];z++)for(int x=b[0];x<=b[3];x++)observed.add(world.getBlockState(new BlockPos(x,y,z)));
         Map<String,Object> worldTerrain=new CombatShadowTerrain(b,observed.toArray(BlockState[]::new)).fingerprint(world);
         if(!CombatSnapshotIO.hash(expected.fingerprint()).equals(CombatSnapshotIO.hash(worldTerrain)))throw new IOException("SHADOW_SERVER_WORLD_TERRAIN_MISMATCH");
         for(BlockPos outside:List.of(new BlockPos(b[0]-1,b[1],b[2]),new BlockPos(b[3]+1,b[1],b[2]),new BlockPos(b[0],b[1]-1,b[2]),new BlockPos(b[0],b[4]+1,b[2]),new BlockPos(b[0],b[1],b[2]-1),new BlockPos(b[0],b[1],b[5]+1))){
+            if(outside.getY()<0 || outside.getY()>255){if(world.getBlockState(outside).getBlock()!=Blocks.VOID_AIR || !world.getFluidState(outside).isEmpty())throw new IOException("SHADOW_WORLD_BUILD_HEIGHT_SEMANTICS");continue;}
             boolean rejected=false;try{world.getBlockState(outside);}catch(IllegalStateException error){rejected=error.getMessage().startsWith("SHADOW_WORLD_OUTSIDE_SNAPSHOT");}if(!rejected)throw new IOException("SHADOW_WORLD_BOUNDARY_NOT_GUARDED");
         }
         System.err.println("[FredoShadow] world bootstrap: controlled world/entity tick");
@@ -208,6 +220,18 @@ public final class CombatShadowServerWorld implements AutoCloseable {
         System.err.println("[FredoShadow] restoring active item aliases, byte flags and status effects; no ticks or effect hooks");
         Map<String,Object> report=CombatActionState.restore(world,snapshot);actionsVerified=true;trialRestoreHashes.put("action",CombatSnapshotIO.hash(snapshot));return report;
     }
+    private boolean coupledTrialConsumed;
+    public Map<String,Object> runOwnedCoupledTrial()throws Exception{
+        if(!Boolean.getBoolean("fredobot.shadow.native") || closed || actorBases!=null || coupledTrialConsumed)throw new IllegalStateException("COUPLED_TRIAL_REQUIRES_FRESH_OWNED_WORLD");coupledTrialConsumed=true;return CombatCoupledTrial.runInWorld(world);
+    }
+    public CombatDuplexReplay.Client openDuplexClient(Map<String,Object> initial,UUID uuid)throws Exception{if(!Boolean.getBoolean("fredobot.shadow.native") || closed || actorBases!=null)throw new IllegalStateException("DUPLEX_FRESH_OWNED_WORLD_REQUIRED");return new CombatDuplexReplay.Client(this,world,initial,uuid);}
+    public void runObservedTravelChain(List<?> frames)throws Exception{runObservedTravelChain(frames,Map.of());}
+    public void runObservedTravelChain(List<?> frames,Map<String,Object> journal)throws Exception{
+        if(!Boolean.getBoolean("fredobot.shadow.native") || closed || actorBases!=null || frames.isEmpty())throw new IllegalStateException("MOVEMENT_CHAIN_REQUIRES_FRESH_OWNED_WORLD");CombatMovementChainReplay.runInWorld(this,world,frames,journal);
+    }
+    public Map<String,Object> runObservedMovement(Map<String,Object> sample)throws Exception{
+        if(!Boolean.getBoolean("fredobot.shadow.native") || closed || actorBases!=null)throw new IllegalStateException("MOVEMENT_REQUIRES_FRESH_OWNED_WORLD");return CombatMovementReplay.runInWorld(world,sample);
+    }
     public Map<String,Object> runObservedArrowImpact(Map<String,Object> sample)throws Exception{
         if(!Boolean.getBoolean("fredobot.shadow.native") || closed || actorBases!=null)throw new IllegalStateException("ARROW_IMPACT_REQUIRES_FRESH_OWNED_WORLD");
         ((ServerWorldProperties)world.getLevelProperties()).setTimeOfDay(((Number)sample.get("worldTimeOfDay")).longValue());return CombatArrowImpactReplay.runInWorld(world,sample);
@@ -219,6 +243,10 @@ public final class CombatShadowServerWorld implements AutoCloseable {
     public Map<String,Object> verifyArrowLaunches(Map<String,Object> snapshot){
         if(closed || actorBases==null || actorIndex==null || randomState==null)throw new IllegalStateException("ARROW_LAUNCH_REPLAY_REQUIRES_ACTORS_AND_RNG");
         System.err.println("[FredoShadow] validating observed arrow launch inputs on unregistered native arrows");return CombatArrowLaunchReplay.verify(world,snapshot);
+    }
+    public void runObservedMobTrace(Map<String,Object> journal)throws Exception{
+        if(closed || actorBases==null || actorIndex==null || navigationState==null || motionState==null || randomState==null || simulationClock==null || !brainVerified || !attributesVerified || !attributeCallbacksVerified || !goalsVerified || !actionsVerified || !damageVerified || trialConsumed)throw new IllegalStateException("OBSERVED_MOB_REQUIRES_RESTORED_WORLD");
+        if(trialRestoreHashes.values().stream().anyMatch(hash->!hash.equals(CombatSnapshotIO.hash(CombatRuntimeGraph.map(journal.get("initial"))))))throw new IllegalStateException("OBSERVED_MOB_RESTORE_INPUT");trialConsumed=true;CombatObservedMobReplay.runInWorld(world,journal,simulationClock,actorBases.entities());
     }
     public Map<String,Object> runNativeTickTrial(Map<String,Object> snapshot)throws Exception{
         if(closed || actorBases==null || actorIndex==null || navigationState==null || motionState==null || randomState==null || simulationClock==null || !brainVerified || !attributesVerified || !attributeCallbacksVerified || !goalsVerified || !actionsVerified || !damageVerified)throw new IllegalStateException("NATIVE_TICK_TRIAL_REQUIRES_ALL_RESTORE_STAGES");
@@ -252,7 +280,9 @@ public final class CombatShadowServerWorld implements AutoCloseable {
         BoundedWorld(Host server,LevelStorage.Session session,LevelProperties properties,FlatChunkGenerator generator){
             super(server,Runnable::run,session,properties,World.OVERWORLD,DimensionType.OVERWORLD_REGISTRY_KEY,DimensionType.getOverworldDimensionType(),PROGRESS,generator,false,0L,List.of(),true);
         }
-        private void check(BlockPos p){int[] b=bounds;if(b!=null && (p.getX()<b[0] || p.getX()>b[3] || p.getY()<b[1] || p.getY()>b[4] || p.getZ()<b[2] || p.getZ()>b[5]))throw new IllegalStateException("SHADOW_WORLD_OUTSIDE_SNAPSHOT "+p.toShortString());}
+        // Outside the 1.16.1 build height, vanilla itself supplies VOID_AIR/empty fluid.
+        // This is known world geometry; in-height uncaptured terrain still fails closed.
+        private void check(BlockPos p){if(p.getY()<0 || p.getY()>255)return;int[] b=bounds;if(b!=null && (p.getX()<b[0] || p.getX()>b[3] || p.getY()<b[1] || p.getY()>b[4] || p.getZ()<b[2] || p.getZ()>b[5]))throw new IllegalStateException("SHADOW_WORLD_OUTSIDE_SNAPSHOT "+p.toShortString());}
         @Override public BlockState getBlockState(BlockPos p){check(p);return super.getBlockState(p);}
         @Override public FluidState getFluidState(BlockPos p){check(p);return super.getFluidState(p);}
         @Override public BlockEntity getBlockEntity(BlockPos p){check(p);if(bounds!=null)throw new IllegalStateException("SHADOW_WORLD_BLOCK_ENTITY_QUERY_UNSUPPORTED");return super.getBlockEntity(p);}

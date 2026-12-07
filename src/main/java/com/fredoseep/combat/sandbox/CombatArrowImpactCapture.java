@@ -10,6 +10,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.entity.mob.SkeletonEntity;
 import net.minecraft.entity.projectile.ArrowEntity;
 import net.minecraft.entity.projectile.PersistentProjectileEntity;
@@ -27,8 +29,8 @@ public final class CombatArrowImpactCapture {
     private CombatArrowImpactCapture(){}
     public record Case(String name,UUID owner,UUID target){}
     private static final class Pending {
-        final SkeletonEntity owner,target;final Map<String,Object> frame;
-        Pending(SkeletonEntity owner,SkeletonEntity target,Map<String,Object> frame){this.owner=owner;this.target=target;this.frame=frame;}
+        final SkeletonEntity owner;final LivingEntity target;final Map<String,Object> frame;
+        Pending(SkeletonEntity owner,LivingEntity target,Map<String,Object> frame){this.owner=owner;this.target=target;this.frame=frame;}
     }
     private static final class Session {
         final MinecraftServer server;final List<Case> cases;final List<Object> samples=new ArrayList<>(),issues=new ArrayList<>();final IdentityHashMap<ArrowEntity,Pending> pending=new IdentityHashMap<>();
@@ -46,15 +48,15 @@ public final class CombatArrowImpactCapture {
         ArrowEntity arrow=(ArrowEntity)projectile;
         try{
             UUID ownerId=(UUID)read(unique(ProjectileEntity.class,UUID.class),arrow);Case selected=session.cases.stream().filter(c->c.owner().equals(ownerId) && c.target().equals(hit.getEntity().getUuid())).findFirst().orElse(null);if(selected==null || session.samples.stream().anyMatch(v->selected.name().equals(map(v).get("case"))))return;
-            if(!(world.getEntity(ownerId) instanceof SkeletonEntity owner) || !(hit.getEntity() instanceof SkeletonEntity target))throw new UnsupportedOperationException("IMPACT_ENTITY_TYPES");
+            if(!(world.getEntity(ownerId) instanceof SkeletonEntity owner) || !(hit.getEntity() instanceof LivingEntity target))throw new UnsupportedOperationException("IMPACT_ENTITY_TYPES");
             CombatImpactActorState.requireProfile(owner);CombatImpactActorState.requireProfile(target);
             if(arrow.hasVehicle() || !arrow.getPassengerList().isEmpty() || arrow.getPierceLevel()!=0 || arrow.isNoClip() || arrow.isOnFire() || read(unique(ArrowEntity.class,Potion.class),arrow)!=Potions.EMPTY || !((Set<?>)read(unique(ArrowEntity.class,Set.class),arrow)).isEmpty())throw new UnsupportedOperationException("IMPACT_ARROW_PROFILE");
             if(world.isRaining() || world.isThundering() || !"minecraft:overworld".equals(world.getRegistryKey().getValue().toString()))throw new UnsupportedOperationException("IMPACT_WORLD_PROFILE");
-            Box bounds=arrow.getBoundingBox().stretch(arrow.getVelocity()).expand(2).union(owner.getBoundingBox().expand(1)).union(target.getBoundingBox().expand(1));
+            Box bounds=arrow.getBoundingBox().stretch(arrow.getVelocity()).expand(target instanceof ServerPlayerEntity?4:2).union(owner.getBoundingBox().expand(1)).union(target.getBoundingBox().expand(1));
             Map<String,Object> frame=new LinkedHashMap<>();frame.put("schema","fredobot-arrow-impact-sample/1");frame.put("case",selected.name());frame.put("owner",ownerId.toString());frame.put("target",target.getUuid().toString());frame.put("projectile",arrow.getUuid().toString());frame.put("worldTick",world.getTime());frame.put("worldTimeOfDay",world.getTimeOfDay());frame.put("dimension",world.getRegistryKey().getValue().toString());frame.put("hit",encode(hit.getPos()));frame.put("terrain",CombatArrowStepCapture.terrain(world,bounds));frame.put("before",states(arrow,owner,target));session.pending.put(arrow,new Pending(owner,target,frame));
         }catch(RuntimeException failure){issue(session,"HEAD",failure);}
     }
-    public static synchronized void after(PersistentProjectileEntity projectile){Session session=active;if(session==null || Boolean.getBoolean("fredobot.shadow.native") || !session.server.isOnThread() || !(projectile instanceof ArrowEntity arrow))return;Pending pending=session.pending.remove(arrow);if(pending==null)return;try{if(!pending.target.isAlive())throw new IllegalStateException("IMPACT_LETHAL_UNSUPPORTED");pending.frame.put("after",states(arrow,pending.owner,pending.target));session.samples.add(Map.copyOf(pending.frame));}catch(RuntimeException failure){issue(session,"RETURN",failure);}}
-    static Map<String,Object> states(ArrowEntity arrow,SkeletonEntity owner,SkeletonEntity target){return Map.of("arrow",CombatArrowStepState.capture(arrow),"owner",CombatImpactActorState.capture(owner),"target",CombatImpactActorState.capture(target));}
+    public static synchronized void after(PersistentProjectileEntity projectile){Session session=active;if(session==null || Boolean.getBoolean("fredobot.shadow.native") || !session.server.isOnThread() || !(projectile instanceof ArrowEntity arrow))return;Pending pending=session.pending.remove(arrow);if(pending==null)return;try{if(!pending.target.isAlive())throw new IllegalStateException("IMPACT_LETHAL_UNSUPPORTED");pending.frame.put("after",states(arrow,pending.owner,pending.target));if(pending.target instanceof ServerPlayerEntity player)CombatMovementCapture.impact(player);session.samples.add(Map.copyOf(pending.frame));}catch(RuntimeException failure){issue(session,"RETURN",failure);}}
+    static Map<String,Object> states(ArrowEntity arrow,SkeletonEntity owner,LivingEntity target){return Map.of("arrow",CombatArrowStepState.capture(arrow),"owner",CombatImpactActorState.capture(owner),"target",CombatImpactActorState.capture(target));}
     private static void issue(Session session,String phase,RuntimeException failure){if(session.issues.size()<8){session.issues.add(Map.of("phase",phase,"error",failure.toString()));System.err.println("[FredoArrowImpactObserver] "+phase+" "+failure);}}
 }

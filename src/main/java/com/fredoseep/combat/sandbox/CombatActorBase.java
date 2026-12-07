@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Explicit, read-only base projection. Not NBT, a complete actor clone, or an AI restorer. */
 public final class CombatActorBase {
@@ -67,6 +68,9 @@ public final class CombatActorBase {
             if(entity instanceof MobEntity mob){mob.setAiDisabled(true);mobs++;}if(entity instanceof ProjectileEntity)projectiles++;
             entities.put(uuid,entity);states.put(uuid,state);
         }
+        // Worker-owned actors keep source IDs. New vanilla projectiles must allocate above them;
+        // setEntityId does not advance vanilla's static allocation counter.
+        reserveDynamicIds(ids.stream().mapToInt(Integer::intValue).max().orElse(0));
         // Bind only after all identities exist. Never silently substitute null for an external target.
         for(var entry:entities.entrySet()){
             Entity e=entry.getValue();Map<String,Object> state=states.get(entry.getKey());
@@ -84,6 +88,10 @@ public final class CombatActorBase {
         // No ticks are performed on these actors. Even the player is a network-free PlayerEntity proxy.
         Map<String,Object> report=Map.ofEntries(Map.entry("schema","fredobot-actor-base-report/1"),Map.entry("actorCount",entities.size()),Map.entry("playerProxyCount",0),Map.entry("serverPlayerCount",players),Map.entry("mobCount",mobs),Map.entry("projectileCount",projectiles),Map.entry("targetBindings",targets),Map.entry("ownerBindings",owners),Map.entry("projectionHash",CombatSnapshotIO.hash(Map.of("actors",verified))),Map.entry("baseRoundtripVerified",true),Map.entry("allActorsBoundToShadowWorld",true),Map.entry("registeredInWorld",false),Map.entry("restoredActorTicks",0),Map.entry("aiStateRestored",false),Map.entry("loadoutSummary",CombatActorLoadout.summary(verified)),Map.entry("equipmentRestored",true),Map.entry("inventoryRestored",true),Map.entry("attributeProjectionVerified",true),Map.entry("allMobAiDisabled",true));
         return new Restored(report,List.copyOf(entities.values()));
+    }
+    private static void reserveDynamicIds(int maximum)throws Exception{
+        if(!Boolean.getBoolean("fredobot.shadow.native"))throw new IllegalStateException("ENTITY_ID_RESERVATION_REQUIRES_WORKER");
+        List<Field> fields=List.of(Entity.class.getDeclaredFields()).stream().filter(f->Modifier.isStatic(f.getModifiers()) && f.getType()==AtomicInteger.class).toList();if(fields.size()!=1)throw new IllegalStateException("ENTITY_ID_COUNTER_LAYOUT");Field field=fields.get(0);field.setAccessible(true);((AtomicInteger)field.get(null)).accumulateAndGet(Math.addExact(maximum,1),Math::max);
     }
     private static UUID readOwnerUuid(ProjectileEntity projectile){
         // Structural lookup survives named/intermediary mappings; 1.16.1 has one UUID field here.

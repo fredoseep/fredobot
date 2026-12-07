@@ -49,16 +49,21 @@ import java.util.concurrent.CompletableFuture;
  * No entity NBT writer is called: those are not assumed free of lazy state changes. */
 public final class CombatSnapshotCapture {
     private CombatSnapshotCapture(){}
+    // Native AI probes candidate terrain beyond the visible combat actors.
+    private static final int MOB_TRACE_TERRAIN_RADIUS=24;
     public static CompletableFuture<Map<String,Object>> request(MinecraftServer server,UUID playerId){
         CompletableFuture<Map<String,Object>> result=new CompletableFuture<>();
         server.execute(()->{try{result.complete(capture(server,playerId));}catch(Exception error){result.completeExceptionally(error);}});return result;
     }
-    private static Map<String,Object> capture(MinecraftServer server,UUID playerId){
+    public static Map<String,Object> captureInitialMobTrace(MinecraftServer server,UUID playerId){return capture(server,playerId,false);}
+    private static Map<String,Object> capture(MinecraftServer server,UUID playerId){return capture(server,playerId,true);}
+    private static Map<String,Object> capture(MinecraftServer server,UUID playerId,boolean includeJournals){
         if(!server.isOnThread())throw new IllegalStateException("SERVER_THREAD_REQUIRED");
         ServerPlayerEntity player=server.getPlayerManager().getPlayer(playerId);if(player==null)throw new IllegalStateException("PLAYER_LEFT");
         ServerWorld world=(ServerWorld)player.world;BlockPos center=player.getBlockPos();
-        int minX=center.getX()-12,maxX=center.getX()+12,minZ=center.getZ()-12,maxZ=center.getZ()+12;
-        int minY=Math.max(0,center.getY()-4),maxY=Math.min(255,center.getY()+8);
+        int radius=includeJournals?12:MOB_TRACE_TERRAIN_RADIUS,below=includeJournals?4:8,above=includeJournals?8:12;
+        int minX=center.getX()-radius,maxX=center.getX()+radius,minZ=center.getZ()-radius,maxZ=center.getZ()+radius;
+        int minY=Math.max(0,center.getY()-below),maxY=Math.min(255,center.getY()+above);
         Map<Long,Chunk> chunks=new LinkedHashMap<>();
         for(int x=minX>>4;x<=maxX>>4;x++)for(int z=minZ>>4;z<=maxZ>>4;z++){
             Chunk chunk=world.getChunkManager().getWorldChunk(x,z);
@@ -70,7 +75,8 @@ public final class CombatSnapshotCapture {
             BlockPos p=new BlockPos(x,y,z);BlockState blockState=chunks.get(chunkKey(x>>4,z>>4)).getBlockState(p);terrainStates.add(blockState);String state=blockState.toString();
             Integer id=paletteIds.get(state);if(id==null){id=paletteIds.size();paletteIds.put(state,id);terrainPalette.add(CombatShadowTerrain.describe(blockState));}cells.add(id);
         }
-        Box bounds=new Box(minX,minY,minZ,maxX+1,maxY+1,maxZ+1);
+        // Widen terrain only: do not enroll unrelated actors from the halo.
+        Box bounds=new Box(center.getX()-12,Math.max(0,center.getY()-4),center.getZ()-12,center.getX()+13,Math.min(256,center.getY()+9),center.getZ()+13);
         List<Entity> entities=new ArrayList<>(world.getEntities(Entity.class,bounds,e->e instanceof LivingEntity || e instanceof ProjectileEntity));
         if(entities.stream().noneMatch(e->e==player))entities.add(player);
         entities.sort((a,b)->a.getUuid().compareTo(b.getUuid()));Map<String,Object> roots=new TreeMap<>();List<Object> actors=new ArrayList<>();List<String> mobIds=new ArrayList<>();int mobs=0;
@@ -93,10 +99,10 @@ public final class CombatSnapshotCapture {
         var graph=new ReadOnlyStateGraph(CombatSnapshotCapture::leaf,4096,32).capture(roots);
         Map<String,Object> out=new LinkedHashMap<>();out.put("schema","fredobot-combat-snapshot/1");out.put("minecraft","1.16.1");out.put("stage","SNAPSHOT_ONLY");out.put("nativeReplayReady",false);
         out.put("captureClock",Map.of("schema","fredobot-capture-clock/1","monotonicNanos",Util.getMeasuringTimeNano()));out.put("worldTimeOfDay",world.getTimeOfDay());
-        out.put("arrowImpacts",CombatArrowImpactCapture.snapshot(world));out.put("arrowSteps",CombatArrowStepCapture.snapshot(world,mobIds));out.put("arrowLaunches",CombatArrowLaunchCapture.snapshot(world,mobIds));
+        if(includeJournals){out.put("observedMobTrace",CombatObservedMobCapture.snapshot(world));out.put("movement",CombatMovementCapture.snapshot(world));out.put("arrowImpacts",CombatArrowImpactCapture.snapshot(world));out.put("arrowSteps",CombatArrowStepCapture.snapshot(world,mobIds));out.put("arrowLaunches",CombatArrowLaunchCapture.snapshot(world,mobIds));}
         out.put("dimension",world.getRegistryKey().getValue().toString());out.put("worldTick",world.getTime());out.put("difficulty",world.getDifficulty().name());out.put("player",playerId.toString());
         out.put("terrainPalette",List.copyOf(terrainPalette));out.put("terrainFingerprint",new CombatShadowTerrain(new int[]{minX,minY,minZ,maxX,maxY,maxZ},terrainStates.toArray(BlockState[]::new)).fingerprint());
-        out.put("bounds",List.of(minX,minY,minZ,maxX,maxY,maxZ));out.put("cellOrder","Y_Z_X");out.put("palette",List.copyOf(paletteIds.keySet()));out.put("cells",List.copyOf(cells));out.put("actors",List.copyOf(actors));out.put("mobCount",mobs);out.put("runtime",graph);out.put("coreCoverage",coverage(graph,actorIds,mobIds));
+        out.put("terrainCapture",Map.of("horizontalRadius",radius,"below",below,"above",above,"cells",cells.size(),"actorHorizontalRadius",12));out.put("bounds",List.of(minX,minY,minZ,maxX,maxY,maxZ));out.put("cellOrder","Y_Z_X");out.put("palette",List.copyOf(paletteIds.keySet()));out.put("cells",List.copyOf(cells));out.put("actors",List.copyOf(actors));out.put("mobCount",mobs);out.put("runtime",graph);out.put("coreCoverage",coverage(graph,actorIds,mobIds));
         out.put("bindingAudit",CombatSnapshotBindings.inspect(graph,actorIds));
         out.put("runtimeScope","COMBAT_RUNTIME_WITH_EXPLICIT_EXTERNAL_SYSTEMS");out.put("excludedSystems",List.of("ADVANCEMENT_TRACKER","RECIPE_BOOK","STAT_HANDLER","SCREEN_HANDLER","FABRIC_SCREEN_CONTEXT"));return Map.copyOf(out);
     }

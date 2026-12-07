@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.Callable;
 
 /** Native registry bootstrap is called ONLY in the isolated worker; fingerprint() reads existing
  * registries in the real game. The isolated path now creates a bootstrap world and a NoAI fixture;
@@ -28,7 +29,7 @@ public final class CombatNativeProbe {
     public static Map<String,Object> analyze(Map<String,Object> request)throws Exception{
         if(!Boolean.getBoolean("fredobot.shadow.native"))throw new IOException("NATIVE_PROBE_REQUIRES_WORKER");
         if(MinecraftServer.class.getClassLoader()!=CombatNativeProbe.class.getClassLoader())throw new IOException("NATIVE_GAME_OUTSIDE_TARGET_LOADER");
-        Bootstrap.initialize();Map<String,Object> actual=fingerprint();
+        String id=String.valueOf(request.get("id"));Map<String,Object> actual=phase(id,"REGISTRIES",()->{Bootstrap.initialize();return fingerprint();});
         if(!(request.get("nativeLaunch") instanceof Map<?,?> launch) || !(launch.get("expected") instanceof Map<?,?> expected))throw new IOException("NATIVE_EXPECTATIONS_MISSING");
         if(!CombatSnapshotIO.hash(actual).equals(hash(expected)))throw new IOException("NATIVE_FINGERPRINT_MISMATCH expected="+expected+" actual="+actual);
         Map<String,Object> reply=new LinkedHashMap<>(CombatShadowMain.analyze(request));
@@ -37,10 +38,14 @@ public final class CombatNativeProbe {
         reply.put("terrainFingerprint",terrainFingerprint);reply.put("terrainFingerprintHash",CombatSnapshotIO.hash(terrainFingerprint));reply.put("terrainViewInitialized",true);reply.put("terrainVerified",true);
         reply.put("status","SHADOW_TERRAIN_VALIDATED");reply.put("nativeRuntimeLoaded",true);reply.put("nativeFingerprint",actual);reply.put("nativeFingerprintHash",CombatSnapshotIO.hash(actual));
         Map<String,Object> worldReport,actorReport,goalReport,navigationReport,motionReport,actionReport,randomReport,damageReport,attributeCallbackReport,attributeRuntimeReport,brainReport,trialReport,launchReport;
-        Map<String,Object> impactReport=CombatArrowImpactReplay.verify(snapshot);reply.put("arrowImpactReport",impactReport);reply.put("arrowImpactReportHash",CombatSnapshotIO.hash(impactReport));
-        Map<String,Object> stepReport=CombatArrowStepReplay.verify(snapshot);reply.put("arrowStepReport",stepReport);reply.put("arrowStepReportHash",CombatSnapshotIO.hash(stepReport));
-        CombatShadowServerWorld world=new CombatShadowServerWorld(snapshot,terrain);
-        try(world){worldReport=world.validate(terrain);world.restoreClockState(snapshot);actorReport=world.restoreActorBases(snapshot);navigationReport=world.restoreNavigationState(snapshot);motionReport=world.restoreMotionState(snapshot);randomReport=world.restoreRandomState(snapshot);goalReport=world.restoreGoalState(snapshot);actionReport=world.restoreActionState(snapshot);damageReport=world.restoreDamageState(snapshot);attributeRuntimeReport=world.restoreAttributeRuntime(snapshot);attributeCallbackReport=world.verifyAttributeCallbacks(snapshot);brainReport=world.restoreBrainState(snapshot);launchReport=world.verifyArrowLaunches(snapshot);world.verifyRandomState();trialReport=world.runNativeTickTrial(snapshot);}
+        Map<String,Object> observedMobs=phase(id,"OBSERVED_MOB_CALLS",()->CombatObservedMobReplay.verify(snapshot));reply.put("observedMobReport",observedMobs);reply.put("observedMobReportHash",CombatSnapshotIO.hash(observedMobs));
+        Map<String,Object> coupled=phase(id,"COUPLED_CONTROLLED_TRIAL",CombatCoupledTrial::verify);reply.put("coupledTrialReport",coupled);reply.put("coupledTrialReportHash",CombatSnapshotIO.hash(coupled));
+        Map<String,Object> chain=phase(id,"CONTINUOUS_TRAVEL",()->CombatMovementChainReplay.verify(snapshot));reply.put("movementChainReport",chain);reply.put("movementChainReportHash",CombatSnapshotIO.hash(chain));
+        Map<String,Object> movementReport=phase(id,"PER_CALL_MOVEMENT",()->CombatMovementReplay.verify(snapshot));reply.put("movementReport",movementReport);reply.put("movementReportHash",CombatSnapshotIO.hash(movementReport));
+        Map<String,Object> impactReport=phase(id,"ARROW_IMPACTS",()->CombatArrowImpactReplay.verify(snapshot));reply.put("arrowImpactReport",impactReport);reply.put("arrowImpactReportHash",CombatSnapshotIO.hash(impactReport));
+        Map<String,Object> stepReport=phase(id,"ARROW_STEPS",()->CombatArrowStepReplay.verify(snapshot));reply.put("arrowStepReport",stepReport);reply.put("arrowStepReportHash",CombatSnapshotIO.hash(stepReport));
+        CombatShadowServerWorld world=phase(id,"MAIN_WORLD_CREATE",()->new CombatShadowServerWorld(snapshot,terrain));
+        try(AutoCloseable closing=()->{phase(id,"MAIN_WORLD_CLOSE",()->{world.close();return null;});}){worldReport=phase(id,"MAIN_WORLD_VALIDATE",()->world.validate(terrain));phase(id,"CLOCK_RESTORE",()->{world.restoreClockState(snapshot);return null;});actorReport=phase(id,"ACTOR_RESTORE",()->world.restoreActorBases(snapshot));navigationReport=phase(id,"NAVIGATION_RESTORE",()->world.restoreNavigationState(snapshot));motionReport=phase(id,"MOTION_RESTORE",()->world.restoreMotionState(snapshot));randomReport=phase(id,"RNG_RESTORE",()->world.restoreRandomState(snapshot));goalReport=phase(id,"GOAL_RESTORE",()->world.restoreGoalState(snapshot));actionReport=phase(id,"ACTION_RESTORE",()->world.restoreActionState(snapshot));damageReport=phase(id,"DAMAGE_RESTORE",()->world.restoreDamageState(snapshot));attributeRuntimeReport=phase(id,"ATTRIBUTE_RESTORE",()->world.restoreAttributeRuntime(snapshot));attributeCallbackReport=phase(id,"ATTRIBUTE_CALLBACKS",()->world.verifyAttributeCallbacks(snapshot));brainReport=phase(id,"BRAIN_RESTORE",()->world.restoreBrainState(snapshot));launchReport=phase(id,"ARROW_LAUNCHES",()->world.verifyArrowLaunches(snapshot));phase(id,"RNG_FINAL_VERIFY",()->{world.verifyRandomState();return null;});trialReport=phase(id,"NATIVE_TICK_TRIAL",()->world.runNativeTickTrial(snapshot));}
         reply.put("arrowLaunchReport",launchReport);reply.put("arrowLaunchReportHash",CombatSnapshotIO.hash(launchReport));
         reply.put("nativeTickTrialReport",trialReport);reply.put("nativeTickTrialReportHash",CombatSnapshotIO.hash(trialReport));reply.put("restoreReportsScope","BEFORE_NATIVE_TICK_TRIAL");
         reply.put("brainStateReport",brainReport);reply.put("brainStateReportHash",CombatSnapshotIO.hash(brainReport));
@@ -55,9 +60,15 @@ public final class CombatNativeProbe {
         reply.put("goalStateReport",goalReport);reply.put("goalStateReportHash",CombatSnapshotIO.hash(goalReport));
         Map<String,Object> indexReport=world.actorIndexReport();reply.put("actorIndexReport",indexReport);reply.put("actorIndexReportHash",CombatSnapshotIO.hash(indexReport));
         reply.put("actorBaseReport",actorReport);reply.put("actorBaseReportHash",CombatSnapshotIO.hash(actorReport));reply.put("actorBaseVerified",true);
-        reply.put("worldReport",worldReport);reply.put("worldReportHash",CombatSnapshotIO.hash(worldReport));reply.put("worldBootstrapVerified",true);reply.put("status","SHADOW_ARROW_IMPACT_VALIDATED");
+        reply.put("worldReport",worldReport);reply.put("worldReportHash",CombatSnapshotIO.hash(worldReport));reply.put("worldBootstrapVerified",true);reply.put("status","SHADOW_OBSERVED_MOB_SEQUENCE_VALIDATED");
         reply.put("worldInitialized",true);reply.put("worldClosedAfterValidation",true);reply.put("snapshotRestored",false);reply.put("entrypointsInvoked","PRELAUNCH_ONLY");return Map.copyOf(reply);
     }
+    private static <T> T phase(String id,String name,Callable<T> operation)throws Exception{
+        long started=System.nanoTime();System.err.println("[FredoShadowPhase] START id="+id+" stage="+name+heap());
+        try{T result=operation.call();System.err.println("[FredoShadowPhase] END id="+id+" stage="+name+" elapsedMs="+(System.nanoTime()-started)/1_000_000L+heap());return result;}
+        catch(Exception | Error error){System.err.println("[FredoShadowPhase] FAIL id="+id+" stage="+name+" elapsedMs="+(System.nanoTime()-started)/1_000_000L+" error="+error);throw error;}
+    }
+    private static String heap(){Runtime runtime=Runtime.getRuntime();return " heapMiB="+((runtime.totalMemory()-runtime.freeMemory())/(1024*1024))+"/"+(runtime.maxMemory()/(1024*1024));}
     private static Map<String,Object> snapshot(Map<String,Object> request)throws IOException{
         if(!(request.get("snapshot") instanceof Map<?,?> map))throw new IOException("SHADOW_SNAPSHOT_MISSING");
         @SuppressWarnings("unchecked") Map<String,Object> snapshot=(Map<String,Object>)map;return snapshot;

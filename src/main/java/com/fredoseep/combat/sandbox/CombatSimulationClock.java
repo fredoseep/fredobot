@@ -2,6 +2,8 @@ package com.fredoseep.combat.sandbox;
 
 import net.minecraft.util.Util;
 import java.util.Map;
+import java.util.List;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
 /** Child-process clock adapter. Only explicit owner-thread scopes see virtual time;
@@ -15,13 +17,23 @@ public final class CombatSimulationClock implements AutoCloseable {
     private long ticks,nanos;
     private int depth;
     private boolean closed,restored;
+    private List<Long> tape;private int tapeIndex;private LongConsumer recorder;
     public CombatSimulationClock(long origin){
         if(!Boolean.getBoolean("fredobot.shadow.native"))throw fail("WORKER_REQUIRED");
         this.origin=this.nanos=origin;
-        synchronized(CombatSimulationClock.class){if(active!=null)throw fail("ALREADY_INSTALLED");previous=Util.nanoTimeSupplier;if(previous==null)throw fail("HOST_SUPPLIER_MISSING");adapter=()->Thread.currentThread()==owner && depth>0?nanos:previous.getAsLong();Util.nanoTimeSupplier=adapter;active=this;}
+        synchronized(CombatSimulationClock.class){if(active!=null)throw fail("ALREADY_INSTALLED");previous=Util.nanoTimeSupplier;if(previous==null)throw fail("HOST_SUPPLIER_MISSING");adapter=()->Thread.currentThread()==owner && depth>0?sampleTime():previous.getAsLong();Util.nanoTimeSupplier=adapter;active=this;}
     }
     public static long capturedOrigin(Map<String,Object> snapshot){
         if(!(snapshot.get("captureClock") instanceof Map<?,?> clock) || !"fredobot-capture-clock/1".equals(clock.get("schema")) || !(clock.get("monotonicNanos") instanceof Number n) || !(n instanceof Long || n instanceof Integer))throw fail("SNAPSHOT_CLOCK_MISSING");return n.longValue();
+    }
+    private long sampleTime(){long value=nanos;if(tape!=null){if(tapeIndex>=tape.size())throw fail("OBSERVED_TIME_TAPE_EXHAUSTED");value=tape.get(tapeIndex++);}if(recorder!=null)recorder.accept(value);return value;}
+    public void observedFrame(long tickOffset,long observedNanos){check();if(depth!=0 || tickOffset<ticks || observedNanos<nanos)throw fail("OBSERVED_TIME_ORDER");ticks=tickOffset;nanos=observedNanos;}
+    public ObservedScope observedScope(List<?> samples){check();if(depth!=0 || tape!=null || recorder!=null || samples.size()>128)throw fail("OBSERVED_TIME_SCOPE");tape=samples.stream().map(v->((Number)v).longValue()).toList();tapeIndex=0;depth++;return new ObservedScope();}
+    /** Native regression uses its owned clock as a read-tape recorder; never source clock replacement. */
+    public ObservedScope recordingScope(LongConsumer consumer){check();if(depth!=0 || tape!=null || recorder!=null)throw fail("OBSERVED_TIME_SCOPE");recorder=consumer;depth++;return new ObservedScope();}
+    public final class ObservedScope implements AutoCloseable {
+        private boolean done;
+        @Override public void close(){if(done)return;check();if(depth!=1)throw fail("OBSERVED_TIME_SCOPE_ORDER");boolean mismatch=tape!=null && tapeIndex!=tape.size();int used=tapeIndex,total=tape==null?0:tape.size();tape=null;recorder=null;depth--;done=true;if(mismatch)throw fail("OBSERVED_TIME_TAPE_UNUSED used="+used+" total="+total);}
     }
     public long originNanos(){return origin;}
     public long ticks(){check();return ticks;}

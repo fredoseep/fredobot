@@ -36,8 +36,12 @@ public final class CombatActionState {
         List<Object> effects=new ArrayList<>();int[] count={0};
         for(StatusEffectInstance effect:living.getActiveStatusEffects().values().stream().sorted(Comparator.comparing(e->effectId(e.getEffectType()))).toList())effects.add(effect(effect,0,count,new IdentityHashMap<>()));
         Map<String,Object> out=new TreeMap<>();out.put("schema","fredobot-action-state/1");out.put("living",true);out.put("activeItem",CombatActorLoadout.stack(stack));out.put("activeItemAlias",alias);
-        out.put("usingItem",living.isUsingItem());out.put("activeHand",living.getActiveHand().name());out.put("preferredHand",living.preferredHand==null?"":living.preferredHand.name());out.put("useTicksLeft",living.getItemUseTimeLeft());
-        out.put("entityFlags",flags(living,Entity.class));out.put("livingFlags",flags(living,LivingEntity.class));
+        // ClientPlayerEntity overrides getActiveHand() with a nullable local cache.
+        // Project the authoritative tracked hand bit, as LivingEntity does on the server.
+        // Keep either hand value even while idle; the worker restores livingFlags exactly.
+        int livingFlags=flags(living,LivingEntity.class);
+        out.put("usingItem",living.isUsingItem());out.put("activeHand",(livingFlags&2)!=0?Hand.OFF_HAND.name():Hand.MAIN_HAND.name());out.put("preferredHand",living.preferredHand==null?"":living.preferredHand.name());out.put("useTicksLeft",living.getItemUseTimeLeft());
+        out.put("entityFlags",flags(living,Entity.class));out.put("livingFlags",livingFlags);
         // Bit zero is NoAI. Source value is diagnostic and must not enable AI on the worker.
         if(living instanceof MobEntity)out.put("mobFlagsWithoutNoAi",flags(living,MobEntity.class)&~1);
         out.put("effects",List.copyOf(effects));return Map.copyOf(out);

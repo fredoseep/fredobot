@@ -24,6 +24,7 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.registry.Registry;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.World;
 
 /** One completed tick per observed arrow, maximum four samples. Source hooks only read.
  * Dry plain arrows with no nearby entity except their unmounted owner are accepted.
@@ -54,7 +55,7 @@ public final class CombatArrowStepCapture {
         }catch(UnsupportedOperationException skip){if(session.skips.size()<16)session.skips.add(Map.of("arrow",arrow.getUuid().toString(),"reason",skip.getMessage()));}catch(RuntimeException failure){issue(session,"HEAD",failure);}
     }
     public static synchronized void after(ArrowEntity arrow){Session session=active;if(session==null || Boolean.getBoolean("fredobot.shadow.native") || !session.server.isOnThread())return;Map<String,Object> frame=session.pending.remove(arrow);if(frame==null)return;try{frame.put("after",CombatArrowStepState.capture(arrow));session.samples.add(Map.copyOf(frame));session.seen.add(arrow.getUuid());}catch(RuntimeException failure){issue(session,"RETURN",failure);}}
-    static Map<String,Object> terrain(ServerWorld world,Box box){
+    static Map<String,Object> terrain(World world,Box box){
         int minX=(int)Math.floor(box.minX),maxX=(int)Math.floor(box.maxX),minY=Math.max(0,(int)Math.floor(box.minY)),maxY=Math.min(255,(int)Math.floor(box.maxY)),minZ=(int)Math.floor(box.minZ),maxZ=(int)Math.floor(box.maxZ);long volume=(long)(maxX-minX+1)*(maxY-minY+1)*(maxZ-minZ+1);if(volume<=0 || volume>4096)throw new UnsupportedOperationException("TERRAIN_VOLUME");
         Map<Long,Chunk> chunks=new LinkedHashMap<>();for(int x=minX>>4;x<=maxX>>4;x++)for(int z=minZ>>4;z<=maxZ>>4;z++){Chunk chunk=world.getChunkManager().getWorldChunk(x,z);if(chunk==null)throw new UnsupportedOperationException("TERRAIN_NOT_LOADED");chunks.put(((long)x<<32)^(z&0xffffffffL),chunk);}
         Map<BlockState,Integer> ids=new LinkedHashMap<>();List<Object> palette=new ArrayList<>(),cells=new ArrayList<>();for(int y=minY;y<=maxY;y++)for(int z=minZ;z<=maxZ;z++)for(int x=minX;x<=maxX;x++){BlockState block=chunks.get(((long)(x>>4)<<32)^((z>>4)&0xffffffffL)).getBlockState(new BlockPos(x,y,z));if(!block.getFluidState().isEmpty() || !BLOCKS.contains(Registry.BLOCK.getId(block.getBlock()).toString()))throw new UnsupportedOperationException("NON_DRY_OR_NON_INERT_BLOCK");Integer index=ids.get(block);if(index==null){index=ids.size();ids.put(block,index);palette.add(CombatShadowTerrain.describe(block));}cells.add(index);}return Map.of("bounds",List.of(minX,minY,minZ,maxX,maxY,maxZ),"cellOrder","Y_Z_X","terrainPalette",palette,"cells",cells);
