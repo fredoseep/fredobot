@@ -14,6 +14,8 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.entity.LivingEntity;
 import java.util.function.Supplier;
 import net.minecraft.entity.Entity;
+import net.minecraft.server.network.EntityTrackerEntry;
+import net.minecraft.network.packet.s2c.play.EntityVelocityUpdateS2CPacket;
 import net.minecraft.entity.mob.MobEntity;
 import net.minecraft.entity.mob.SkeletonEntity;
 import net.minecraft.server.MinecraftServer;
@@ -29,11 +31,31 @@ public final class CombatObservedMobCapture {
     private static volatile Session active;
     private static final class Session {
         final MinecraftServer server;final UUID player;final List<UUID> mobs;final Supplier<Map<String,Object>> initialCapture;final List<Object> feedback=new ArrayList<>();
-        Map<String,Object> initial,pending,pendingArrow,pendingPlayer,pendingExhaustion,initialPlayer,initialPlayerDamage,initialHandler;UUID pendingMob,pendingArrowId;final Set<UUID> arrows=new HashSet<>();final List<Object> arrowCalls=new ArrayList<>(),playerCalls=new ArrayList<>(),exhaustionCalls=new ArrayList<>(),timeline=new ArrayList<>();int playerTicks,exhaustionTicks,exhaustionDepth;int arrowTicks;final List<Object> deferredClient=new ArrayList<>(),steps=new ArrayList<>(),issues=new ArrayList<>();CombatDuplexCapture.Journal duplex;
+        Map<String,Object> initial,pending,pendingArrow,pendingPlayer,pendingExhaustion,initialPlayer,initialPlayerDamage,initialHandler,initialPlayerMetadata;UUID pendingMob,pendingArrowId,initialMobTickHead;final Set<UUID> arrows=new HashSet<>();final List<Object> arrowCalls=new ArrayList<>(),playerCalls=new ArrayList<>(),exhaustionCalls=new ArrayList<>(),timeline=new ArrayList<>();int playerTicks,exhaustionTicks,exhaustionDepth;int arrowTicks;final List<Object> deferredClient=new ArrayList<>(),steps=new ArrayList<>(),issues=new ArrayList<>();CombatDuplexCapture.Journal duplex;boolean scheduleFeedback, scriptedInput;int scriptStartAge=Integer.MIN_VALUE;
         Session(MinecraftServer server,UUID player,List<UUID> mobs,Supplier<Map<String,Object>> capture){this.server=server;this.player=player;this.mobs=List.copyOf(mobs);initialCapture=capture;}
     }
     public static synchronized void arm(MinecraftServer server,UUID player,List<UUID> mobs,Supplier<Map<String,Object>> capture){if(mobs.isEmpty() || mobs.size()>2 || mobs.stream().distinct().count()!=mobs.size())throw new IllegalArgumentException("OBSERVED_MOB_SELECTION");active=new Session(server,player,mobs,capture);}
     public static synchronized void armDuplex(MinecraftServer server,UUID player,List<UUID> mobs,Supplier<Map<String,Object>> capture){arm(server,player,mobs,capture);Session s=active;s.duplex=new CombatDuplexCapture.Journal(ref->{if(s.pending!=null || s.pendingArrow!=null || s.pendingPlayer!=null || s.pendingExhaustion!=null)s.deferredClient.add(ref);else s.timeline.add(ref);});}
+    public static synchronized void armDuplexFeedback(MinecraftServer server,UUID player,List<UUID> mobs,Supplier<Map<String,Object>> capture){armDuplex(server,player,mobs,capture);Session s=active;s.duplex=new CombatDuplexCapture.Journal(ref->{if(s.pending!=null || s.pendingArrow!=null || s.pendingPlayer!=null || s.pendingExhaustion!=null || (s.duplex.tracking() && "CLIENT".equals(ref.get("kind"))))s.deferredClient.add(ref);else s.timeline.add(ref);},true);}
+    public static synchronized void armScheduledDuplexFeedback(MinecraftServer server,UUID player,List<UUID> mobs,Supplier<Map<String,Object>> capture){
+        armDuplexFeedback(server,player,mobs,capture);active.scheduleFeedback=true;
+    }
+    public static synchronized void armScriptedDuplexFeedback(MinecraftServer server,UUID player,List<UUID> mobs,Supplier<Map<String,Object>> capture){
+        armScheduledDuplexFeedback(server,player,mobs,capture);active.scriptedInput=true;
+    }
+    /** Only invoked for the current local player, at the actual client travel call. */
+    public static synchronized Vec3d scriptedTravel(PlayerEntity player,Vec3d vanilla){
+        Session s=clientSession(player);
+        if(s==null || !s.scriptedInput)return vanilla;
+        if(s.scriptStartAge==Integer.MIN_VALUE)s.scriptStartAge=player.age;
+        int index=player.age-s.scriptStartAge;
+        if(index<0 || index>=CombatScriptedTrial.SCRIPT_TICKS)return vanilla;
+        return new Vec3d(CombatScriptedTrial.strafeAt(index),0,0);
+    }
+    public static synchronized void beforeTracking(EntityTrackerEntry tracker,ServerPlayerEntity player){Session s=trackingSession(player);if(s==null || s.steps.size()>=TICKS*s.mobs.size())return;try{if(s.pending!=null || s.pendingArrow!=null || s.pendingPlayer!=null || s.pendingExhaustion!=null)throw new IllegalStateException("DUPLEX_TRACKING_INSIDE_SERVER_CALL");s.duplex.beforeTracking(tracker,player);}catch(RuntimeException e){issue(s,"TRACKING_HEAD",e);}}
+    public static synchronized void afterTracking(EntityTrackerEntry tracker,ServerPlayerEntity player){Session s=trackingSession(player);if(s!=null)try{s.duplex.afterTracking(tracker,player);flushClient(s);}catch(RuntimeException e){issue(s,"TRACKING_RETURN",e);}}
+    public static synchronized void serverVelocity(ServerPlayerEntity player,EntityVelocityUpdateS2CPacket packet){Session s=trackingSession(player);if(s==null || s.steps.size()>=TICKS*s.mobs.size())return;try{s.duplex.serverVelocity(player,packet);}catch(RuntimeException e){issue(s,"SERVER_VELOCITY",e);}}
+    private static Session trackingSession(ServerPlayerEntity p){Session s=active;return s!=null && s.duplex!=null && s.duplex.serverFeedback() && !Boolean.getBoolean("fredobot.shadow.native") && s.server.isOnThread() && p.world.getServer()==s.server && s.player.equals(p.getUuid()) && s.initial!=null && s.issues.isEmpty()?s:null;}
     private static void flushClient(Session s){s.timeline.addAll(s.deferredClient);s.deferredClient.clear();}
     private static Session clientSession(PlayerEntity p){Session s=active;return s!=null && s.duplex!=null && !Boolean.getBoolean("fredobot.shadow.native") && p.world.isClient && s.player.equals(p.getUuid()) && s.initial!=null && s.issues.isEmpty()?s:null;}
     public static synchronized void clientBeforeTravel(PlayerEntity p,Vec3d input){Session s=clientSession(p);if(s==null || s.steps.size()>=TICKS*s.mobs.size())return;try{s.duplex.beforeTravel(p,input);}catch(RuntimeException e){issue(s,"DUPLEX_TRAVEL_HEAD",e);}}
@@ -47,8 +69,12 @@ public final class CombatObservedMobCapture {
         try{
             for(UUID id:s.mobs)if(!(world.getEntity(id) instanceof MobEntity m) || m.isAiDisabled())return;
             if(s.pending!=null)throw new IllegalStateException("NESTED_MOB_TICK");
-            if(s.initial==null)s.initial=s.initialCapture.get();ServerPlayerEntity player=s.server.getPlayerManager().getPlayer(s.player);if(player==null || player.world!=world)throw new IllegalStateException("PLAYER_LEFT");
-            if(s.initialPlayer==null){s.initialPlayer=CombatImpactActorState.capture(player);s.initialPlayerDamage=CombatDamageState.capture(player);s.initialHandler=CombatPlayerPacketState.handler(player);}
+            if(s.initial==null){
+                s.initial=s.initialCapture.get();
+                if(s.scriptedInput)s.initialMobTickHead=mob.getUuid();
+            }
+            ServerPlayerEntity player=s.server.getPlayerManager().getPlayer(s.player);if(player==null || player.world!=world)throw new IllegalStateException("PLAYER_LEFT");
+            if(s.initialPlayer==null){s.initialPlayer=CombatImpactActorState.capture(player);s.initialPlayerDamage=CombatDamageState.capture(player);s.initialHandler=CombatPlayerPacketState.handler(player);if(s.scheduleFeedback)s.initialPlayerMetadata=CombatPlayerTrackingState.metadata(player);}
             long count=s.steps.stream().filter(v->mob.getUuid().toString().equals(((Map<?,?>)v).get("mob"))).count();if(count>=TICKS)throw new IllegalStateException("MOB_TICK_ORDER_UNBALANCED");
             Map<String,Object> frame=new LinkedHashMap<>();frame.put("exhaustionCalls",List.copyOf(s.exhaustionCalls));s.exhaustionCalls.clear();frame.put("playerCalls",List.copyOf(s.playerCalls));s.playerCalls.clear();frame.put("timeline",List.copyOf(s.timeline));s.timeline.clear();frame.put("playerPacket",CombatPlayerPacketState.capture(player));frame.put("playerCombat",CombatPlayerCombatState.capture(player));frame.put("projectileCalls",List.copyOf(s.arrowCalls));s.arrowCalls.clear();frame.put("projectileBirths",new ArrayList<Object>());frame.put("externalAttacks",List.copyOf(s.feedback));s.feedback.clear();frame.put("mob",mob.getUuid().toString());frame.put("sequence",s.steps.size()+1);frame.put("worldTick",world.getTime());frame.put("dayTime",world.getTimeOfDay());frame.put("player",CombatObservedMobState.player(player));frame.put("before",CombatObservedMobState.capture(mob));frame.put("beforeWorldRng",CombatRandomState.capture(world.random).projection());frame.put("observedNanos",Util.getMeasuringTimeNano());frame.put("clockReads",new ArrayList<Long>());frame.put("emissions",new ArrayList<Object>());s.pending=frame;s.pendingMob=mob.getUuid();
         }catch(RuntimeException error){issue(s,"HEAD",error);}
@@ -107,6 +133,6 @@ public final class CombatObservedMobCapture {
     public static synchronized boolean ready(MinecraftServer server){return active!=null && active.server==server && active.issues.isEmpty() && active.pending==null && active.pendingArrow==null && active.pendingPlayer==null && active.pendingExhaustion==null && active.steps.size()==TICKS*active.mobs.size() && (active.duplex==null || !active.duplex.pending());}
     public static synchronized Map<String,Object> diagnostics(MinecraftServer server){return active==null || active.server!=server?Map.of("status","INACTIVE"):Map.of("steps",active.steps.size(),"issues",List.copyOf(active.issues),"duplex",active.duplex==null?Map.of():active.duplex.diagnostics());}
     public static synchronized Map<String,Object> snapshot(ServerWorld world){Session s=active;if(s==null || s.server!=world.getServer())return CombatObservedMobReport.empty();return CombatMobTraceCodec.pack(snapshotFields(s));}
-    private static Map<String,Object> snapshotFields(Session s){Map<String,Object> out=new LinkedHashMap<>(Map.of("emissionCapture","ACCEPTED_SPAWN_RETURN","ticksPerMob",TICKS,"schema","fredobot-observed-mob-trace/1","status","ARMED","mobs",s.mobs.stream().map(UUID::toString).toList(),"initial",s.initial==null?Map.of():s.initial,"steps",List.copyOf(s.steps),"issues",List.copyOf(s.issues),"sourceObserverWrites",0,"sourceObserverRngDraws",0));out.put("playerCapture",s.duplex==null?"NATIVE_PLAYER_PACKET_CHAIN/1":"NATIVE_PLAYER_DUPLEX_CHAIN/1");if(s.duplex!=null)out.put("duplex",s.duplex.export(s.steps));out.put("initialHandlerState",s.initialHandler==null?Map.of():s.initialHandler);out.put("initialPlayerState",s.initialPlayer==null?Map.of():s.initialPlayer);out.put("initialPlayerDamage",s.initialPlayerDamage==null?Map.of():s.initialPlayerDamage);out.put("projectileCapture","SPAWN_STATE_AND_CONTINUOUS_TICK/1");return out;}
+    private static Map<String,Object> snapshotFields(Session s){Map<String,Object> out=new LinkedHashMap<>(Map.of("emissionCapture","ACCEPTED_SPAWN_RETURN","ticksPerMob",TICKS,"schema","fredobot-observed-mob-trace/1","status","ARMED","mobs",s.mobs.stream().map(UUID::toString).toList(),"initial",s.initial==null?Map.of():s.initial,"steps",List.copyOf(s.steps),"issues",List.copyOf(s.issues),"sourceObserverWrites",0,"sourceObserverRngDraws",0));out.put("playerCapture",s.duplex==null?"NATIVE_PLAYER_PACKET_CHAIN/1":s.duplex.serverFeedback()?(s.scheduleFeedback?"NATIVE_PLAYER_DUPLEX_CHAIN/3":"NATIVE_PLAYER_DUPLEX_CHAIN/2"):"NATIVE_PLAYER_DUPLEX_CHAIN/1");if(s.duplex!=null)out.put("duplex",s.duplex.export(s.steps));if(s.initialPlayerMetadata!=null)out.put("initialPlayerMetadata",s.initialPlayerMetadata);if(s.scriptedInput)out.put("scriptStartClientAge",s.scriptStartAge);if(s.initialMobTickHead!=null)out.put("initialMobTickHead",s.initialMobTickHead.toString());out.put("initialHandlerState",s.initialHandler==null?Map.of():s.initialHandler);out.put("initialPlayerState",s.initialPlayer==null?Map.of():s.initialPlayer);out.put("initialPlayerDamage",s.initialPlayerDamage==null?Map.of():s.initialPlayerDamage);out.put("projectileCapture","SPAWN_STATE_AND_CONTINUOUS_TICK/1");return out;}
     public static synchronized void stop(MinecraftServer server){if(active!=null && active.server==server)active=null;}
 }

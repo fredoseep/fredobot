@@ -213,6 +213,23 @@ public final class CombatShadowWorker implements AutoCloseable {
     private static void verifyMovementReport(Map<String,Object> reply,Map<String,Object> snapshot)throws IOException{
         Map<String,Object> observedExpected=CombatObservedMobReport.expected(snapshot.get("observedMobTrace") instanceof Map<?,?> raw?castMap(raw):CombatObservedMobReport.empty()),observedActual=castMap(reply.get("observedMobReport"));if(!CombatSnapshotIO.hash(observedExpected).equals(CombatSnapshotIO.hash(observedActual)) || !CombatSnapshotIO.hash(observedActual).equals(reply.get("observedMobReportHash")))throw new IOException("SHADOW_OBSERVED_MOB_REPORT_MISMATCH");
 
+        if("CAPTURED".equals(observedExpected.get("initialPlayerMetadataSource"))){
+            Map<String,Object> prediction=castMap(reply.get("scriptedCombatReport"));
+            if(!"fredobot-scripted-combat/1".equals(prediction.get("schema"))
+                    || !CombatSnapshotIO.hash(castMap(castMap(snapshot.get("observedMobTrace")).get("initial"))).equals(prediction.get("initialHash"))
+                    || !(prediction.get("trace") instanceof List<?> rows) || rows.isEmpty() || rows.size()>40
+                    || !CombatSnapshotIO.hash(Map.of("rows",rows)).equals(prediction.get("traceHash"))
+                    || !CombatSnapshotIO.hash(prediction).equals(reply.get("scriptedCombatReportHash"))
+                    || integer(prediction,"futureObservationInputs")!=0 || integer(prediction,"interTickStateRestores")!=0)
+                throw new IOException("SHADOW_SCRIPTED_COMBAT_REPORT_MISMATCH");
+        }
+        if(snapshot.get("observedMobTrace") instanceof Map<?,?> scriptedSource && scriptedSource.containsKey("scriptStartClientAge")){
+            Map<String,Object> comparison=castMap(reply.get("scriptedActualComparison"));
+            if(!"fredobot-scripted-actual-comparison/1".equals(comparison.get("schema"))
+                    || !CombatSnapshotIO.hash(comparison).equals(reply.get("scriptedActualComparisonHash"))
+                    || integer(comparison,"clientPairs")<14 || integer(comparison,"serverPairs")<14 || integer(comparison,"combatPairs")<14)
+                throw new IOException("SHADOW_SCRIPTED_ACTUAL_COMPARISON_MISMATCH");
+        }
         Map<String,Object> coupled=castMap(reply.get("coupledTrialReport"));try{CombatCoupledContract.verify(coupled);}catch(RuntimeException invalid){throw new IOException("SHADOW_COUPLED_TRIAL_REPORT_MISMATCH",invalid);}if(!CombatSnapshotIO.hash(coupled).equals(reply.get("coupledTrialReportHash")))throw new IOException("SHADOW_COUPLED_TRIAL_REPORT_HASH");
 
         Map<String,Object> chainExpected=CombatMovementChain.expected(snapshot.get("movement") instanceof Map<?,?> journal?castMap(journal):CombatMovementReport.empty()),chainActual=castMap(reply.get("movementChainReport"));if(!CombatSnapshotIO.hash(chainExpected).equals(CombatSnapshotIO.hash(chainActual)) || !CombatSnapshotIO.hash(chainActual).equals(reply.get("movementChainReportHash")))throw new IOException("SHADOW_MOVEMENT_CHAIN_REPORT_MISMATCH");

@@ -27,7 +27,7 @@ public final class CombatPlayerChainReport {
                 int pi=0,ai=0,ei=0;
                 for(Object item:timeline){
                     Map<?,?> ref=(Map<?,?>)item;int index=((Number)ref.get("index")).intValue();Map<?,?> call;
-                    if(CombatDuplexReport.enabled(journal) && "CLIENT".equals(ref.get("kind")))continue;
+                    if(CombatDuplexReport.enabled(journal) && ("CLIENT".equals(ref.get("kind")) || "SERVER_TRACK".equals(ref.get("kind"))))continue;
                     if("PLAYER".equals(ref.get("kind"))){
                         if(index!=pi++ || index<0 || index>=players.size())throw new IllegalStateException("PLAYER_CHAIN_TIMELINE");call=(Map<?,?>)players.get(index);
                         if("WORLD_TICK".equals(call.get("kind")))world++;else if("LIVING_TICK".equals(call.get("kind")))living++;else if(packet && "NETWORK_TICK".equals(call.get("kind"))){network++;living++;}else if(packet && "MOVE_PACKET".equals(call.get("kind"))){if(!(call.get("packet") instanceof Map<?,?> input) || input.size()!=8)throw new IllegalStateException("PLAYER_PACKET_COMMAND_MISSING");validatePacket(input);moves++;}else throw new IllegalStateException("PLAYER_CHAIN_KIND");

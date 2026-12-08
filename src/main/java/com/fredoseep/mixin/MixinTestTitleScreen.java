@@ -24,9 +24,9 @@ public abstract class MixinTestTitleScreen extends Screen {
                 });
         addButton(button);
         addButton(new ButtonWidget(8, height - 56, 156, 20,
-                new LiteralText("战斗沙箱快照测试"), pressed -> {
+                new LiteralText("战斗沙箱（Shift：5轮）"), pressed -> {
                     if (CreativeWorldTestRunner.isActive()) CreativeWorldTestRunner.command("/fredotest stop");
-                    else CreativeWorldTestRunner.start("combat_snapshot", 1, null);
+                    else CreativeWorldTestRunner.start("combat_snapshot", Screen.hasShiftDown() ? 5 : 1, null);
                 }));
     }
 }

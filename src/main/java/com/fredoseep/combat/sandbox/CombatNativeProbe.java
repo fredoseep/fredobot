@@ -39,6 +39,20 @@ public final class CombatNativeProbe {
         reply.put("status","SHADOW_TERRAIN_VALIDATED");reply.put("nativeRuntimeLoaded",true);reply.put("nativeFingerprint",actual);reply.put("nativeFingerprintHash",CombatSnapshotIO.hash(actual));
         Map<String,Object> worldReport,actorReport,goalReport,navigationReport,motionReport,actionReport,randomReport,damageReport,attributeCallbackReport,attributeRuntimeReport,brainReport,trialReport,launchReport;
         Map<String,Object> observedMobs=phase(id,"OBSERVED_MOB_CALLS",()->CombatObservedMobReplay.verify(snapshot));reply.put("observedMobReport",observedMobs);reply.put("observedMobReportHash",CombatSnapshotIO.hash(observedMobs));
+        Map<String,Object> scripted=phase(id,"SCRIPTED_COMBAT_PREDICTION",()->CombatScriptedTrial.verify(snapshot));
+        reply.put("scriptedCombatReport",scripted);reply.put("scriptedCombatReportHash",CombatSnapshotIO.hash(scripted));
+        Map<String,Object> comparison=new LinkedHashMap<>(CombatScriptedComparison.compare(snapshot,scripted));
+        if(!comparison.isEmpty()){
+            Map<String,Object> diagnostic;
+            try{
+                diagnostic=phase(id,"SCRIPTED_OBSERVED_LAUNCH_REPLAY",()->CombatObservedLaunchReplay.compare(snapshot,comparison));
+            }catch(RuntimeException e){
+                // Keep the independent prediction available; the phase log records the underlying exception.
+                diagnostic=Map.of("status","REPLAY_ERROR","diagnosticOnly",true,"errorType",e.getClass().getSimpleName());
+            }
+            comparison.put("sameLaunchVelocityReplay",diagnostic);
+        }
+        reply.put("scriptedActualComparison",comparison);reply.put("scriptedActualComparisonHash",CombatSnapshotIO.hash(comparison));
         Map<String,Object> coupled=phase(id,"COUPLED_CONTROLLED_TRIAL",CombatCoupledTrial::verify);reply.put("coupledTrialReport",coupled);reply.put("coupledTrialReportHash",CombatSnapshotIO.hash(coupled));
         Map<String,Object> chain=phase(id,"CONTINUOUS_TRAVEL",()->CombatMovementChainReplay.verify(snapshot));reply.put("movementChainReport",chain);reply.put("movementChainReportHash",CombatSnapshotIO.hash(chain));
         Map<String,Object> movementReport=phase(id,"PER_CALL_MOVEMENT",()->CombatMovementReplay.verify(snapshot));reply.put("movementReport",movementReport);reply.put("movementReportHash",CombatSnapshotIO.hash(movementReport));

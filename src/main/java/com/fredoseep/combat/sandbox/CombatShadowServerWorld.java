@@ -244,6 +244,16 @@ public final class CombatShadowServerWorld implements AutoCloseable {
         if(closed || actorBases==null || actorIndex==null || randomState==null)throw new IllegalStateException("ARROW_LAUNCH_REPLAY_REQUIRES_ACTORS_AND_RNG");
         System.err.println("[FredoShadow] validating observed arrow launch inputs on unregistered native arrows");return CombatArrowLaunchReplay.verify(world,snapshot);
     }
+    Map<String,Object> runScriptedCombat(Map<String,Object> initial,Map<String,Object> start,List<Double> script,int[] bounds,ServerPlayerEntity client,CombatObservedLaunchReplay.Plan replay)throws Exception{
+        if(closed || actorBases==null || simulationClock==null || trialConsumed || trialRestoreHashes.size()!=10
+                || trialRestoreHashes.values().stream().anyMatch(hash->!hash.equals(CombatSnapshotIO.hash(initial))))throw new IllegalStateException("SCRIPTED_COMBAT_REQUIRES_RESTORED_WORLD");
+        trialConsumed=true;
+        return CombatScriptedTrial.run(world,simulationClock,initial,start,script,bounds,client,replay);
+    }
+    Map<String,Object> scriptedClientContext(Map<String,Object> start)throws Exception{
+        CombatPlayerChain.initialize(world,start);
+        return CombatPlayerMotionState.capture(CombatPlayerCombatState.player(world,CombatRuntimeGraph.map(start.get("initialPlayerState"))));
+    }
     public void runObservedMobTrace(Map<String,Object> journal)throws Exception{
         if(closed || actorBases==null || actorIndex==null || navigationState==null || motionState==null || randomState==null || simulationClock==null || !brainVerified || !attributesVerified || !attributeCallbacksVerified || !goalsVerified || !actionsVerified || !damageVerified || trialConsumed)throw new IllegalStateException("OBSERVED_MOB_REQUIRES_RESTORED_WORLD");
         if(trialRestoreHashes.values().stream().anyMatch(hash->!hash.equals(CombatSnapshotIO.hash(CombatRuntimeGraph.map(journal.get("initial"))))))throw new IllegalStateException("OBSERVED_MOB_RESTORE_INPUT");trialConsumed=true;CombatObservedMobReplay.runInWorld(world,journal,simulationClock,actorBases.entities());

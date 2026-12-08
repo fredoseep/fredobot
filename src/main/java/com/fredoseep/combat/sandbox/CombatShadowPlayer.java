@@ -15,11 +15,17 @@ import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
 import java.util.UUID;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /** Only in the worker. A real ServerPlayerEntity with an unconnected, outbound-discarding
  * protocol adapter. No login, channel, event loop, network tick or incoming packets. */
 public final class CombatShadowPlayer {
     private CombatShadowPlayer(){}
+    private record PacketTap(ServerPlayerEntity player,Consumer<Packet<?>> sink){}
+    private static final ThreadLocal<PacketTap> OUTBOUND=new ThreadLocal<>();
+    public static AutoCloseable observePackets(ServerPlayerEntity player,Consumer<Packet<?>> sink){if(!Boolean.getBoolean("fredobot.shadow.native") || OUTBOUND.get()!=null || !channelAbsent(player))throw new IllegalStateException("SHADOW_PACKET_TAP_OWNERSHIP");PacketTap tap=new PacketTap(player,sink);OUTBOUND.set(tap);return ()->{if(OUTBOUND.get()!=tap)throw new IllegalStateException("SHADOW_PACKET_TAP_ORDER");OUTBOUND.remove();};}
+    private static void outbound(ServerPlayerEntity player,Packet<?> packet){PacketTap tap=OUTBOUND.get();if(tap!=null && tap.player==player)tap.sink.accept(packet);}
+
     public static ServerPlayerEntity create(ServerWorld world,UUID uuid,GameMode mode){
         return create(world,uuid,mode,false);
     }
@@ -68,9 +74,9 @@ public final class CombatShadowPlayer {
     }
     private static final class Sink extends ServerPlayNetworkHandler {
         Sink(ServerWorld world,ClientConnection connection,ServerPlayerEntity player){super(world.getServer(),connection,player);}
-        @Override public void sendPacket(Packet<?> packet){}
+        @Override public void sendPacket(Packet<?> packet){outbound(player,packet);}
         @Override public void sendPacket(Packet<?> packet,GenericFutureListener<? extends Future<? super Void>> listener){
-            if(listener!=null)throw new IllegalStateException("SHADOW_PACKET_COMPLETION_UNSUPPORTED");
+            if(listener!=null)throw new IllegalStateException("SHADOW_PACKET_COMPLETION_UNSUPPORTED");outbound(player,packet);
         }
     }
 }
