@@ -2,6 +2,7 @@ package com.fredoseep.combat.sandbox;
 
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.fluid.FluidState;
 import net.minecraft.state.property.Property;
@@ -74,6 +75,13 @@ public final class CombatShadowTerrain implements BlockView {
     @Override public BlockEntity getBlockEntity(BlockPos pos){index(pos);throw new IllegalStateException("TERRAIN_BLOCK_ENTITY_QUERY_UNSUPPORTED");}
     @Override public int getHeight(){return 256;}
     @Override public int getMaxLightLevel(){return 15;}
+    CombatShadowTerrain passageFixture(){
+        var cells=states.clone();
+        for(int x=-1;x<=3;x++)for(int y=4;y<=6;y++)for(int z:new int[]{-1,1})
+            cells[index(new BlockPos(x,y,z))]=Blocks.STONE.getDefaultState();
+        return new CombatShadowTerrain(bounds,cells);
+    }
+
     public int[] bounds(){return bounds.clone();}
     public Map<String,Object> fingerprint(){return fingerprint(this);}
     public Map<String,Object> fingerprint(BlockView collisionView){

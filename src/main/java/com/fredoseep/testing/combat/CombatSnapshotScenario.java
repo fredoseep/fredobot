@@ -18,6 +18,7 @@ import net.minecraft.client.gui.screen.GameMenuScreen;
 import net.minecraft.entity.mob.MobEntity;
 import net.minecraft.world.World;
 import net.minecraft.server.MinecraftServer;
+import com.fredoseep.combat.sandbox.CombatObjectiveRoutes;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -29,6 +30,9 @@ import java.util.concurrent.CompletableFuture;
 /** Controlled native sandbox contracts and repeatability, not source-world replay equivalence.
  * Commands create the fixture; authoritative observers only read gameplay state. */
 public final class CombatSnapshotScenario implements CreativeWorldScenario {
+    private final boolean objectiveRoute;
+    public CombatSnapshotScenario(){this(false);}
+    public CombatSnapshotScenario(boolean objectiveRoute){this.objectiveRoute=objectiveRoute;}
     private final List<UUID> mobs=List.of(UUID.randomUUID(),UUID.randomUUID());
     private List<CombatArrowImpactCapture.Case> impactCases=List.of("normal","critical","armor","absorption","invulnerable").stream().map(name->new CombatArrowImpactCapture.Case(name,UUID.randomUUID(),UUID.randomUUID())).toList();
     private int phase,enteredAge,retries,lastSpawnAge,checks;
@@ -42,8 +46,11 @@ public final class CombatSnapshotScenario implements CreativeWorldScenario {
     private Map<String,Object> first;
     private CombatShadowWorker worker;
     private CompletableFuture<Map<String,Object>> shadowPending;
+    private CompletableFuture<Void> analysisWorkerExit;
+    private CombatPassageFixturePlanner passagePlanner;
+    private Map<String,Object> nativeLaunch;
     private Map<String,Object> savedDetails,firstWorkerReply;
-    @Override public String name(){return "combat_snapshot";}
+    @Override public String name(){return objectiveRoute?"combat_route":"combat_snapshot";}
     @Override public boolean tickWhilePaused(){return true;}
     @Override public void start(CreativeTestContext c){
         List<CombatArrowImpactCapture.Case> expanded=new ArrayList<>(impactCases);expanded.add(new CombatArrowImpactCapture.Case("player_armor_absorption",mobs.get(0),c.client.player.getUuid()));impactCases=List.copyOf(expanded);
@@ -52,7 +59,9 @@ public final class CombatSnapshotScenario implements CreativeWorldScenario {
         c.command("/effect give @s minecraft:resistance 120 3 true");
         c.command("/replaceitem entity @s hotbar.2 minecraft:stone_axe{Damage:7,Enchantments:[{id:\"minecraft:efficiency\",lvl:2s}]} 1");
         c.command("/replaceitem entity @s inventory.0 minecraft:cobblestone 37");
-        c.command("/replaceitem entity @s armor.chest minecraft:iron_chestplate 1");
+        // The movement capture starts on the velocity packet. The client's armor update can
+        // arrive a tick later, so the player fixture uses armor that still mitigates but cannot wear.
+        c.command("/replaceitem entity @s armor.chest minecraft:iron_chestplate{Unbreakable:1b} 1");
         c.command("/attribute @s minecraft:generic.max_health base set 24");
         // Fixed terrain cases are away from the combat warmup; retain native partial/fluid shapes.
         c.command("/setblock 7 4 -7 minecraft:oak_slab[type=bottom,waterlogged=false]");
@@ -68,7 +77,13 @@ public final class CombatSnapshotScenario implements CreativeWorldScenario {
     }
     @Override public void tick(CreativeTestContext c){
         if(closed || c.done())return;
-        if(System.nanoTime()>deadline){finish(c,TestBatch.Outcome.ERROR,"SNAPSHOT_STAGE_TIMEOUT",Map.of("phase",phase,"paused",c.client.isPaused()));return;}
+        if(System.nanoTime()>deadline){
+            if(phase==7 && savedDetails!=null){
+                savedDetails.put("dodgeSweepError","SNAPSHOT_STAGE_TIMEOUT");
+                finish(c,TestBatch.Outcome.ERROR,objectiveRoute?"OBJECTIVE_ROUTE_ERROR":"DODGE_SWEEP_ERROR",savedDetails);
+            }else finish(c,TestBatch.Outcome.ERROR,"SNAPSHOT_STAGE_TIMEOUT",Map.of("phase",phase,"paused",c.client.isPaused()));
+            return;
+        }
         try{
             if(phase==0){
                 if(c.client.player.age-enteredAge<30)return;
@@ -152,7 +167,56 @@ public final class CombatSnapshotScenario implements CreativeWorldScenario {
                 savedDetails.put("historicalArrowCaseExercised",damage.get("historyEntityClonesCreated") instanceof Number historyCount && historyCount.intValue()>0);savedDetails.put("nonemptyDamageRecordsExercised",damage.get("recordCount") instanceof Number damageRecords && damageRecords.intValue()>0);
                 savedDetails.put("nativeTickTrialReport",reply.get("nativeTickTrialReport"));savedDetails.put("restoreReportsScope",reply.get("restoreReportsScope"));savedDetails.put("brainStateReport",reply.get("brainStateReport"));savedDetails.put("damageStateReport",damage);savedDetails.put("attributeRuntimeReport",reply.get("attributeRuntimeReport"));savedDetails.put("attributeCallbackReport",reply.get("attributeCallbackReport"));savedDetails.put("stage","SHADOW_SCRIPTED_COMBAT");savedDetails.put("workerPid",reply.get("workerPid"));savedDetails.put("parentPid",ProcessHandle.current().pid());
                 savedDetails.put("workerRequests",2);savedDetails.put("workerHash",reply.get("snapshotHash"));savedDetails.put("nativeRuntimeLoaded",true);savedDetails.put("worldInitialized",true);savedDetails.put("worldBootstrapVerified",true);savedDetails.put("worldClosedAfterValidation",true);savedDetails.put("worldReport",reply.get("worldReport"));savedDetails.put("actorBaseVerified",true);savedDetails.put("actorBaseReport",reply.get("actorBaseReport"));savedDetails.put("actorIndexReport",reply.get("actorIndexReport"));savedDetails.put("goalStateReport",reply.get("goalStateReport"));savedDetails.put("navigationStateReport",reply.get("navigationStateReport"));savedDetails.put("motionStateReport",reply.get("motionStateReport"));savedDetails.put("actionStateReport",reply.get("actionStateReport"));savedDetails.put("randomStateReport",reply.get("randomStateReport"));savedDetails.put("clockStateReport",reply.get("clockStateReport"));savedDetails.put("snapshotRestored",false);savedDetails.put("nativeFingerprint",reply.get("nativeFingerprint"));savedDetails.put("terrainFingerprint",reply.get("terrainFingerprint"));savedDetails.put("terrainViewInitialized",true);savedDetails.put("terrainVerified",true);
-                finish(c,TestBatch.Outcome.PASS,"SHADOW_SCRIPTED_COMBAT_ACTUAL_COMPARED",savedDetails);return;
+                phase=7;
+                deadline=System.nanoTime()+(CombatShadowWorker.DODGE_REQUEST_TIMEOUT_SECONDS+15L)*1_000_000_000L;
+                c.phase(objectiveRoute?"沙箱阶段 37：Fusion 分别搜索左右绕路":"沙箱阶段 37：比较基线与分阶段战术组合");
+                analysisWorkerExit=worker.closeAndAwaitExit();
+                shadowPending=null;
+                return;
+            }
+            if(phase==7){
+                if(shadowPending==null){
+                    if(!analysisWorkerExit.isDone())return;
+                    analysisWorkerExit.join();
+                    CombatObjectiveRoutes.Request routeRequest=null;
+                    if(objectiveRoute){
+                        if(passagePlanner==null)passagePlanner=new CombatPassageFixturePlanner(c.client);
+                        boolean ready;
+                        try{ready=passagePlanner.tick();}
+                        catch(RuntimeException failure){
+                            savedDetails.put("fusionRouteMetrics",passagePlanner.metrics());
+                            throw failure;
+                        }
+                        if(!ready)return;
+                        savedDetails.put("fusionRouteMetrics",passagePlanner.metrics());
+                        routeRequest=passagePlanner.request();
+                        savedDetails.put("objectiveRouteRequest",routeRequest.encode());
+                        c.event("objective_fusion_route_ready",Map.of("request",routeRequest.encode(),"metrics",passagePlanner.metrics()));
+                        c.phase("沙箱阶段 38：比较左右绕路、直走等待与击退");
+                    }
+                    worker=CombatShadowWorker.forDodgeSweep(c.client.runDirectory.toPath(),nativeLaunch);
+                    shadowPending=objectiveRoute?worker.objectiveRoutes(first,routeRequest):worker.dodgeSweep(first);
+                    return;
+                }
+                if(!shadowPending.isDone())return;
+                var reply=shadowPending.join();
+                if(objectiveRoute){
+                    var report=(Map<?,?>)reply.get("objectiveRouteReport");
+                    savedDetails.put("objectiveRouteReport",report);
+                    savedDetails.put("workerRequests",3);
+                    savedDetails.put("objectiveWorkerPid",reply.get("workerPid"));
+                    boolean compared=CombatObjectiveRoutes.demonstratesDualFusionPassage(report);
+                    finish(c,compared?TestBatch.Outcome.PASS:TestBatch.Outcome.ERROR,
+                            compared?"SHADOW_OBJECTIVE_DUAL_FUSION_PASSAGE_COMPARED":"SHADOW_OBJECTIVE_DUAL_FUSION_PASSAGE_NOT_DEMONSTRATED",savedDetails);
+                    return;
+                }
+                var dodgePids=(List<?>)reply.get("workerPids");
+                savedDetails.put("workerRequests",2+dodgePids.size());
+                savedDetails.put("dodgeWorkerPid",reply.get("workerPid"));
+                savedDetails.put("dodgeWorkerPids",dodgePids);
+                savedDetails.put("dodgeSweepReport",reply.get("dodgeSweepReport"));
+                finish(c,TestBatch.Outcome.PASS,"SHADOW_SCRIPTED_COMBAT_AND_DODGE_SWEEP_COMPARED",savedDetails);
+                return;
             }
             if(pending==null){pending=CombatSnapshotCapture.request(c.client.getServer(),c.client.player.getUuid());return;}
             if(!pending.isDone())return;Map<String,Object> snapshot=pending.join();pending=null;
@@ -171,8 +235,14 @@ public final class CombatSnapshotScenario implements CreativeWorldScenario {
             if(readIssues.keySet().stream().anyMatch(key->key instanceof String reason && reason.startsWith("PREDICATE_CAPTURE_ACCESS_REQUIRED"))){details.put("requiredVmArgument",ReadOnlyPredicateComposition.VM_ARGUMENT);finish(c,TestBatch.Outcome.SKIP,"PREDICATE_CAPTURE_ACCESS_REQUIRED",details);return;}
             first=snapshot;savedDetails=details;phase=3;deadline=System.nanoTime()+(2L*CombatShadowWorker.NATIVE_REQUEST_TIMEOUT_SECONDS+30L)*1_000_000_000L;
             c.phase("沙箱阶段 36：同脚本实跑与短程预测对照");
-            worker=new CombatShadowWorker(c.client.runDirectory.toPath(),CombatNativeLaunch.capture());shadowPending=worker.analyze(snapshot);
-        }catch(Exception error){finish(c,TestBatch.Outcome.ERROR,phase==3?"SHADOW_WORKER_ERROR":"SNAPSHOT_CAPTURE_ERROR",Map.of("error",error.toString(),"phase",phase));}
+            nativeLaunch=CombatNativeLaunch.capture();
+            worker=new CombatShadowWorker(c.client.runDirectory.toPath(),nativeLaunch);shadowPending=worker.analyze(snapshot);
+        }catch(Exception error){
+            if(phase==7 && savedDetails!=null){
+                savedDetails.put("dodgeSweepError",error.toString());
+                finish(c,TestBatch.Outcome.ERROR,objectiveRoute?"OBJECTIVE_ROUTE_ERROR":"DODGE_SWEEP_ERROR",savedDetails);
+            }else finish(c,TestBatch.Outcome.ERROR,phase==3?"SHADOW_WORKER_ERROR":"SNAPSHOT_CAPTURE_ERROR",Map.of("error",error.toString(),"phase",phase));
+        }
     }
     private void spawnImpactFixtures(CreativeTestContext c){
         c.command("/effect clear @s");c.command("/effect give @s minecraft:absorption 120 0 true");c.command("/gamemode survival");
@@ -186,7 +256,7 @@ public final class CombatSnapshotScenario implements CreativeWorldScenario {
     private void launchImpactFixtures(CreativeTestContext c){
         for(int i=0;i<impactCases.size();i++){var test=impactCases.get(i);if(test.name().equals("player_armor_absorption")){c.command("/summon minecraft:arrow -1.2 5 0.5 {Owner:"+PacketCombatScenario.uuidNbt(test.owner())+",Motion:[1.5d,0.0d,0.0d],damage:4.0d,Tags:[\"fredo_impact\"]}");continue;}c.command("/summon minecraft:arrow -7.8 5 "+(-10.5+i*3)+" {Owner:"+PacketCombatScenario.uuidNbt(test.owner())+",Motion:[1.5d,0.0d,0.0d],damage:2.0d,crit:"+(test.name().equals("critical")?"1b":"0b")+",Tags:[\"fredo_impact\"]}");}
     }
-    private void release(CreativeTestContext c){CombatObservedMobCapture.stop(observedServer);CombatMovementCapture.stop(observedServer);CombatArrowImpactCapture.stop(observedServer);CombatArrowLaunchCapture.stop(observedServer);CombatArrowStepCapture.stop(observedServer);observedServer=null;if(worker!=null){worker.close();worker=null;}if(pause!=null && c.client.currentScreen==pause)c.client.openScreen(null);pause=null;}
+    private void release(CreativeTestContext c){if(passagePlanner!=null){passagePlanner.close();passagePlanner=null;}CombatObservedMobCapture.stop(observedServer);CombatMovementCapture.stop(observedServer);CombatArrowImpactCapture.stop(observedServer);CombatArrowLaunchCapture.stop(observedServer);CombatArrowStepCapture.stop(observedServer);observedServer=null;if(worker!=null){worker.close();worker=null;}if(pause!=null && c.client.currentScreen==pause)c.client.openScreen(null);pause=null;}
     private void finish(CreativeTestContext c,TestBatch.Outcome result,String reason,Map<String,?> details){release(c);c.complete(result,reason,details);}
     @Override public void close(CreativeTestContext c){closed=true;release(c);}
 }

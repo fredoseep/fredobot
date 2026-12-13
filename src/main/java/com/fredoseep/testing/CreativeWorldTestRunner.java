@@ -16,6 +16,10 @@ import com.fredoseep.testing.combat.MixedThreatScenario;
 import com.fredoseep.testing.combat.ProjectileFusionScenario;
 import com.fredoseep.testing.combat.ThreatNavigationScenario;
 import com.fredoseep.testing.combat.CombatSnapshotScenario;
+import com.fredoseep.testing.combat.LiveDodgeScenario;
+import com.fredoseep.testing.combat.LiveCombatRouteAdvisory;
+import com.fredoseep.testing.combat.LiveRouteAdvisoryScenario;
+import net.minecraft.util.math.Vec3d;
 import com.google.gson.Gson;
 import me.voidxwalker.autoreset.Atum;
 import net.minecraft.client.MinecraftClient;
@@ -86,6 +90,10 @@ public final class CreativeWorldTestRunner {
         register("ranged_contact", TacticalKnockbackScenario::rangedContact);
         register("threat_navigation", ThreatNavigationScenario::new);
         register("combat_snapshot", CombatSnapshotScenario::new);
+        register("combat_route", () -> new CombatSnapshotScenario(true));
+        register("combat_route_shadow", LiveRouteAdvisoryScenario::new);
+        register("combat_route_clear", () -> new LiveRouteAdvisoryScenario(true));
+        register("combat_live_dodge", LiveDodgeScenario::new);
         register("projectile_fusion", ProjectileFusionScenario::new);
         register("mixed_threats", MixedThreatScenario::new);
         register("block_guard", TacticalKnockbackScenario::blockGuard);
@@ -122,10 +130,14 @@ public final class CreativeWorldTestRunner {
     public static void register(String name, Supplier<CreativeWorldScenario> scenario) { SCENARIOS.put(name, scenario); }
 
     public static void start(String name, int rounds, Long firstSeed) {
+        if(LiveCombatRouteAdvisory.isActive()){say(MinecraftClient.getInstance(),"请先停止路线旁路评估");return;}
         INSTANCE.begin(MinecraftClient.getInstance(), name, rounds, firstSeed);
     }
 
-    public static void tick(MinecraftClient client) { INSTANCE.pump(client); }
+    public static void tick(MinecraftClient client) {
+        LiveCombatRouteAdvisory.tick(client);
+        INSTANCE.pump(client);
+    }
     public static void chat(Text message) {
         if (INSTANCE.active && INSTANCE.context != null && !INSTANCE.context.done()
                 && INSTANCE.phase == Phase.RUNNING) INSTANCE.guard(() -> INSTANCE.scenario.onChat(INSTANCE.context, message));
@@ -141,13 +153,24 @@ public final class CreativeWorldTestRunner {
         if (args.length == 0 || !args[0].equalsIgnoreCase("/fredotest")) return false;
         MinecraftClient client = MinecraftClient.getInstance();
         try {
-            if (args.length == 2 && args[1].equalsIgnoreCase("stop")) INSTANCE.cancel("USER_STOP");
+            if(args.length>=2 && args[1].equalsIgnoreCase("route_shadow")){
+                if(args.length==3 && args[2].equalsIgnoreCase("stop"))LiveCombatRouteAdvisory.stop(client);
+                else if(args.length!=5)say(client,"用法：/fredotest route_shadow <x> <y> <z>，或 route_shadow stop");
+                else {
+                    if(INSTANCE.active)throw new IllegalArgumentException("请先结束正在运行的沙箱测试");
+                    LiveCombatRouteAdvisory.start(client,new Vec3d(Double.parseDouble(args[2]),Double.parseDouble(args[3]),Double.parseDouble(args[4])));
+                }
+            }
+            else if (args.length == 2 && args[1].equalsIgnoreCase("stop")) {
+                if(INSTANCE.active || !LiveCombatRouteAdvisory.stop(client))INSTANCE.cancel("USER_STOP");
+            }
             else if (args.length == 2 && args[1].equalsIgnoreCase("status")) say(client, INSTANCE.status());
             else if (args.length >= 2 && args.length <= 4 && SCENARIOS.containsKey(args[1])) {
-                int rounds = args.length >= 3 ? Integer.parseInt(args[2]) : (args[1].equals("nether") || args[1].equals("combat") || args[1].equals("knockback") || args[1].equals("pursuit") || args[1].equals("defense") || args[1].equals("defense_ready") || args[1].equals("threat_defense") || args[1].equals("predictive_defense") || args[1].equals("sidestep_defense") || args[1].equals("terrain_defense") || args[1].equals("escape_defense") || (args[1].equals("combat_snapshot") || args[1].equals("threat_navigation") || args[1].equals("projectile_fusion") || args[1].equals("mixed_threats")) || args[1].equals("block_guard") || args[1].equals("bow_evasion") || args[1].equals("projectile_evasion") || args[1].equals("contact_jump") || args[1].equals("contact_robustness") || args[1].equals("contact_impulse") || args[1].equals("contact_tracking") || args[1].equals("ranged_contact") || args[1].equals("ranged_pursuit") || args[1].equals("tactical_knockback") || args[1].equals("weapon_yaw") || args[1].equals("validated_defense") || args[1].equals("continuation_defense") || args[1].equals("moving_critical") || args[1].equals("critical_pursuit") || args[1].equals("critical")) ? 1 : 10;
+                int rounds = args.length >= 3 ? Integer.parseInt(args[2]) : (args[1].equals("nether") || args[1].equals("combat") || args[1].equals("knockback") || args[1].equals("pursuit") || args[1].equals("defense") || args[1].equals("defense_ready") || args[1].equals("threat_defense") || args[1].equals("predictive_defense") || args[1].equals("sidestep_defense") || args[1].equals("terrain_defense") || args[1].equals("escape_defense") || (args[1].equals("combat_snapshot") || args[1].equals("combat_route") || args[1].equals("combat_route_shadow") || args[1].equals("combat_route_clear") || args[1].equals("combat_live_dodge") || args[1].equals("threat_navigation") || args[1].equals("projectile_fusion") || args[1].equals("mixed_threats")) || args[1].equals("block_guard") || args[1].equals("bow_evasion") || args[1].equals("projectile_evasion") || args[1].equals("contact_jump") || args[1].equals("contact_robustness") || args[1].equals("contact_impulse") || args[1].equals("contact_tracking") || args[1].equals("ranged_contact") || args[1].equals("ranged_pursuit") || args[1].equals("tactical_knockback") || args[1].equals("weapon_yaw") || args[1].equals("validated_defense") || args[1].equals("continuation_defense") || args[1].equals("moving_critical") || args[1].equals("critical_pursuit") || args[1].equals("critical")) ? 1 : 10;
                 Long seed = args.length == 4 ? Long.valueOf(args[3]) : null;
+                if(LiveCombatRouteAdvisory.isActive())throw new IllegalArgumentException("请先停止路线旁路评估");
                 INSTANCE.begin(client, args[1], rounds, seed);
-            } else say(client, "用法：/fredotest combat_snapshot [轮数1..10] [seed] | threat_navigation [1] [seed] | projectile_fusion [1] [seed] | mixed_threats [1] [seed] | block_guard [1] [seed] | bow_evasion [1] [seed] | projectile_evasion [1] [seed] | contact_jump [1] [seed] | contact_robustness [1] [seed] | contact_impulse [1] [seed] | contact_tracking [1] [seed] | ranged_contact [1] [seed] | ranged_pursuit [1] [seed] | tactical_knockback [1] [seed] | weapon_yaw [1] [seed] | validated_defense [1] [seed] | continuation_defense [1] [seed] | moving_critical [1] [seed] | critical_pursuit [1] [seed] | critical [1] [seed] | escape_defense [1] [seed] | terrain_defense [1] [seed] | sidestep_defense [1] [seed] | predictive_defense [1] [seed] | threat_defense [1] [seed] | defense_ready [1] [seed] | defense [1] [seed] | pursuit [1] [seed] | knockback [1] [seed] | combat [1] [seed] | nether [1] [seed] | treasure [轮数1..1000] [seed] | stop | status");
+            } else say(client, "用法：/fredotest combat_route [轮数1..10] [seed] | combat_snapshot [轮数1..10] [seed] | combat_live_dodge [轮数1..10] [seed] | threat_navigation [1] [seed] | projectile_fusion [1] [seed] | mixed_threats [1] [seed] | block_guard [1] [seed] | bow_evasion [1] [seed] | projectile_evasion [1] [seed] | contact_jump [1] [seed] | contact_robustness [1] [seed] | contact_impulse [1] [seed] | contact_tracking [1] [seed] | ranged_contact [1] [seed] | ranged_pursuit [1] [seed] | tactical_knockback [1] [seed] | weapon_yaw [1] [seed] | validated_defense [1] [seed] | continuation_defense [1] [seed] | moving_critical [1] [seed] | critical_pursuit [1] [seed] | critical [1] [seed] | escape_defense [1] [seed] | terrain_defense [1] [seed] | sidestep_defense [1] [seed] | predictive_defense [1] [seed] | threat_defense [1] [seed] | defense_ready [1] [seed] | defense [1] [seed] | pursuit [1] [seed] | knockback [1] [seed] | combat [1] [seed] | nether [1] [seed] | treasure [轮数1..1000] [seed] | stop | status");
         } catch (IllegalArgumentException exception) { say(client, "参数错误：" + exception.getMessage()); }
         return true;
     }
@@ -159,8 +182,8 @@ public final class CreativeWorldTestRunner {
         if (selected == null) throw new IllegalArgumentException("unknown test: " + name);
         if ((name.equals("combat") || name.equals("knockback") || name.equals("pursuit") || name.equals("defense") || name.equals("defense_ready") || name.equals("threat_defense") || name.equals("predictive_defense") || name.equals("sidestep_defense") || name.equals("terrain_defense") || name.equals("escape_defense") || (name.equals("threat_navigation") || name.equals("projectile_fusion") || name.equals("mixed_threats")) || name.equals("block_guard") || name.equals("bow_evasion") || name.equals("projectile_evasion") || name.equals("contact_jump") || name.equals("contact_robustness") || name.equals("contact_impulse") || name.equals("contact_tracking") || name.equals("ranged_contact") || name.equals("ranged_pursuit") || name.equals("tactical_knockback") || name.equals("weapon_yaw") || name.equals("validated_defense") || name.equals("continuation_defense") || name.equals("moving_critical") || name.equals("critical_pursuit") || name.equals("critical")) && rounds != 1) throw new IllegalArgumentException("攻击测试一次运行一个世界，内部自动遍历所有项目");
         if (name.equals("nether") && rounds != 1) throw new IllegalArgumentException("地狱测试交接给 Bot，一次只创建一个世界");
-        boolean snapshotBatch = name.equals("combat_snapshot");
-        if (snapshotBatch && (rounds < 1 || rounds > 10)) throw new IllegalArgumentException("战斗沙箱测试支持 1 至 10 轮");
+        boolean snapshotBatch = name.equals("combat_snapshot") || name.equals("combat_route");
+        if ((snapshotBatch || name.equals("combat_route_shadow") || name.equals("combat_route_clear") || name.equals("combat_live_dodge")) && (rounds < 1 || rounds > 10)) throw new IllegalArgumentException("战斗沙箱测试支持 1 至 10 轮");
         TestBatch requested = new TestBatch(rounds);
         runId = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")) + "-" + UUID.randomUUID();
         reportPath = client.runDirectory.toPath().resolve("logs/fredobot-tests/" + runId + ".jsonl");
@@ -180,7 +203,7 @@ public final class CreativeWorldTestRunner {
         Fredobot.isTesting = true;
         combatBatchComparison = snapshotBatch ? new CombatBatchComparison() : null;
         batch = requested; factory = selected; this.firstSeed = firstSeed;
-        flatCombatWorld = name.equals("combat") || name.equals("knockback") || name.equals("pursuit") || name.equals("defense") || name.equals("defense_ready") || name.equals("threat_defense") || name.equals("predictive_defense") || name.equals("sidestep_defense") || name.equals("terrain_defense") || name.equals("escape_defense") || (name.equals("combat_snapshot") || name.equals("threat_navigation") || name.equals("projectile_fusion") || name.equals("mixed_threats")) || name.equals("block_guard") || name.equals("bow_evasion") || name.equals("projectile_evasion") || name.equals("contact_jump") || name.equals("contact_robustness") || name.equals("contact_impulse") || name.equals("contact_tracking") || name.equals("ranged_contact") || name.equals("ranged_pursuit") || name.equals("tactical_knockback") || name.equals("weapon_yaw") || name.equals("validated_defense") || name.equals("continuation_defense") || name.equals("moving_critical") || name.equals("critical_pursuit") || name.equals("critical");
+        flatCombatWorld = name.equals("combat") || name.equals("knockback") || name.equals("pursuit") || name.equals("defense") || name.equals("defense_ready") || name.equals("threat_defense") || name.equals("predictive_defense") || name.equals("sidestep_defense") || name.equals("terrain_defense") || name.equals("escape_defense") || (snapshotBatch || name.equals("combat_route_shadow") || name.equals("combat_route_clear") || name.equals("combat_live_dodge") || name.equals("threat_navigation") || name.equals("projectile_fusion") || name.equals("mixed_threats")) || name.equals("block_guard") || name.equals("bow_evasion") || name.equals("projectile_evasion") || name.equals("contact_jump") || name.equals("contact_robustness") || name.equals("contact_impulse") || name.equals("contact_tracking") || name.equals("ranged_contact") || name.equals("ranged_pursuit") || name.equals("tactical_knockback") || name.equals("weapon_yaw") || name.equals("validated_defense") || name.equals("continuation_defense") || name.equals("moving_critical") || name.equals("critical_pursuit") || name.equals("critical");
         seeds = firstSeed == null ? new Random() : new Random(firstSeed);
         ownedWorlds.clear(); context = null; expectedWorld = null; scenario = null;
         consecutiveErrors = 0;

@@ -33,6 +33,29 @@ public final class CombatNativeProbe {
         if(!(request.get("nativeLaunch") instanceof Map<?,?> launch) || !(launch.get("expected") instanceof Map<?,?> expected))throw new IOException("NATIVE_EXPECTATIONS_MISSING");
         if(!CombatSnapshotIO.hash(actual).equals(hash(expected)))throw new IOException("NATIVE_FINGERPRINT_MISMATCH expected="+expected+" actual="+actual);
         Map<String,Object> reply=new LinkedHashMap<>(CombatShadowMain.analyze(request));
+        if(request.get("objectiveRoutes") instanceof Map<?,?>){
+            var checkpoint=CombatRuntimeGraph.map(snapshot(request).get("observedMobTrace"));
+            var query=CombatObjectiveRoutes.Request.decode(CombatRuntimeGraph.map(request.get("objectiveRoutes")));
+            var report=phase(id,"OBJECTIVE_ROUTES",()->CombatObjectiveRoutes.evaluate(checkpoint,query));
+            reply.put("status","SHADOW_OBJECTIVE_ROUTES_COMPLETE");
+            reply.put("nativeFingerprintHash",CombatSnapshotIO.hash(actual));
+            reply.put("objectiveRouteReport",report);
+            reply.put("objectiveRouteReportHash",CombatSnapshotIO.hash(report));
+            return Map.copyOf(reply);
+        }
+        if(Boolean.TRUE.equals(request.get("dodgeSweepOnly"))){
+            var checkpoint=CombatRuntimeGraph.map(snapshot(request).get("observedMobTrace"));
+            Object seedValue=request.get("dodgeSweepSeed");
+            if(!(seedValue instanceof Integer || seedValue instanceof Long))throw new IOException("DODGE_SWEEP_SEED_REQUIRED");
+            long seedBatch=((Number)seedValue).longValue();
+            var sweep=phase(id,"DODGE_SWEEP",()->CombatDodgeSweep.evaluateSeed(checkpoint,seedBatch,(action,seed)->
+                    System.err.println("[FredoShadowPhase] SAMPLE id="+id+" stage=DODGE_SWEEP action="+action+" seed="+seed+heap())));
+            reply.put("status","SHADOW_DODGE_SWEEP_COMPLETE");
+            reply.put("nativeFingerprintHash",CombatSnapshotIO.hash(actual));
+            reply.put("dodgeSweepReport",sweep);
+            reply.put("dodgeSweepReportHash",CombatSnapshotIO.hash(sweep));
+            return Map.copyOf(reply);
+        }
         Map<String,Object> snapshot=snapshot(request);CombatShadowTerrain terrain=CombatShadowTerrain.restore(snapshot);Map<String,Object> terrainFingerprint=terrain.fingerprint();
         if(!(snapshot.get("terrainFingerprint") instanceof Map<?,?> expectedTerrain) || !CombatSnapshotIO.hash(terrainFingerprint).equals(hash(expectedTerrain)))throw new IOException("SHADOW_TERRAIN_FINGERPRINT_MISMATCH");
         reply.put("terrainFingerprint",terrainFingerprint);reply.put("terrainFingerprintHash",CombatSnapshotIO.hash(terrainFingerprint));reply.put("terrainViewInitialized",true);reply.put("terrainVerified",true);

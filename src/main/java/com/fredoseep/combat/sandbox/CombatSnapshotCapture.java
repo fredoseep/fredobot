@@ -20,7 +20,10 @@ import net.minecraft.entity.ai.brain.Activity;
 import net.minecraft.entity.effect.StatusEffect;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.EntityPose;
 import net.minecraft.entity.mob.MobEntity;
+import net.minecraft.entity.mob.SkeletonEntity;
+import net.minecraft.world.GameMode;
 import net.minecraft.entity.projectile.ProjectileEntity;
 import net.minecraft.item.Item;
 import net.minecraft.network.ClientConnection;
@@ -55,9 +58,96 @@ public final class CombatSnapshotCapture {
         CompletableFuture<Map<String,Object>> result=new CompletableFuture<>();
         server.execute(()->{try{result.complete(capture(server,playerId));}catch(Exception error){result.completeExceptionally(error);}});return result;
     }
+    /** One paused server boundary only; no source-future observations or fixture staging. */
+    public static CompletableFuture<Map<String,Object>> requestRouteAdvisory(MinecraftServer server,UUID playerId){
+        return requestRouteAdvisory(server,playerId,null);
+    }
+
+    /** Explicit participants for the disposable route test world. */
+    public static CompletableFuture<Map<String,Object>> requestRouteAdvisoryFixture(
+            MinecraftServer server,UUID playerId,List<UUID> skeletonIds){
+        if(skeletonIds.size()!=2 || skeletonIds.get(0).equals(skeletonIds.get(1)))
+            throw new IllegalArgumentException("ADVISORY_FIXTURE_REQUIRES_DISTINCT_SKELETON_IDS");
+        return requestRouteAdvisory(server,playerId,List.copyOf(skeletonIds));
+    }
+
+    private static CompletableFuture<Map<String,Object>> requestRouteAdvisory(
+            MinecraftServer server,UUID playerId,List<UUID> fixtureIds){
+        CompletableFuture<Map<String,Object>> result=new CompletableFuture<>();
+        server.execute(()->{
+            try{
+                if(result.isCancelled())return;
+                var player=server.getPlayerManager().getPlayer(playerId);
+                if(player==null || player.interactionManager.getGameMode()!=GameMode.SURVIVAL || !player.isAlive()
+                        || !player.isOnGround() || player.getPose()!=EntityPose.STANDING || player.isSprinting() || player.isSneaking() || player.hasVehicle()
+                        || player.isTouchingWater() || player.isUsingItem() || player.abilities.flying
+                        || Math.hypot(player.getVelocity().x,player.getVelocity().z)>.05)
+                    throw new IllegalStateException("ADVISORY_REQUIRES_SETTLED_SURVIVAL_PLAYER");
+                var world=(ServerWorld)player.world;
+                if(!world.getRegistryKey().equals(World.OVERWORLD))
+                    throw new IllegalStateException("ADVISORY_OVERWORLD_ONLY");
+                BlockPos center=player.getBlockPos();
+                var bounds=new Box(center.getX()-12,Math.max(0,center.getY()-4),center.getZ()-12,
+                        center.getX()+13,Math.min(256,center.getY()+9),center.getZ()+13);
+                var others=world.getEntities(Entity.class,bounds,e->e!=player && (e instanceof LivingEntity || e instanceof ProjectileEntity));
+                List<Entity> participants=others;
+                if(fixtureIds!=null){
+                    participants=new ArrayList<>(2);
+                    for(UUID id:fixtureIds){
+                        Entity actor=world.getEntity(id);
+                        if(!activeSkeleton(actor) || !bounds.intersects(actor.getBoundingBox()))
+                            throw new IllegalStateException("ADVISORY_FIXTURE_SKELETON_UNAVAILABLE id="+id
+                                    +" actor="+(actor==null?"missing":describeActor(actor))
+                                    +" nearby="+others.stream().map(CombatSnapshotCapture::describeActor).toList());
+                        participants.add(actor);
+                    }
+                }else if(others.size()!=2 || others.stream().anyMatch(actor->!activeSkeleton(actor))){
+                    throw new IllegalStateException("ADVISORY_REQUIRES_TWO_ACTIVE_SKELETONS_AND_NO_OTHER_ACTORS nearby="
+                            +others.stream().map(CombatSnapshotCapture::describeActor).toList());
+                }
+                var initial=capture(server,playerId,false,participants);
+                var ids=participants.stream().map(e->e.getUuid().toString()).sorted().toList();
+                var checkpoint=Map.of("initial",initial,"mobs",ids,
+                        "playerCapture","NATIVE_PLAYER_DUPLEX_CHAIN/3",
+                        "initialPlayerState",CombatImpactActorState.capture(player),
+                        "initialPlayerDamage",CombatDamageState.capture(player),
+                        "initialHandlerState",CombatPlayerPacketState.handler(player),
+                        "initialPlayerMetadata",CombatPlayerTrackingState.metadata(player));
+                var out=new LinkedHashMap<>(initial);
+                out.put("observedMobTrace",checkpoint);
+                var context=new LinkedHashMap<String,Object>();
+                context.put("source","PAUSED_SERVER_BOUNDARY");
+                context.put("position",List.of(player.getX(),player.getY(),player.getZ()));
+                if(fixtureIds!=null){
+                    context.put("fixtureActors",participants.stream().map(CombatSnapshotCapture::describeActor).toList());
+                    var included=participants;
+                    context.put("otherNearbyActors",others.stream().filter(actor->!included.contains(actor))
+                            .map(CombatSnapshotCapture::describeActor).toList());
+                }
+                out.put("routeAdvisory",Map.copyOf(context));
+                result.complete(Map.copyOf(out));
+            }catch(Exception error){result.completeExceptionally(error);}
+        });
+        return result;
+    }
+    private static boolean activeSkeleton(Entity entity){
+        return entity instanceof SkeletonEntity skeleton && skeleton.isAlive()
+                && !skeleton.isAiDisabled() && !skeleton.hasVehicle();
+    }
+
+    private static Map<String,Object> describeActor(Entity entity){
+        return Map.of("id",entity.getUuid().toString(),"type",Registry.ENTITY_TYPE.getId(entity.getType()).toString(),
+                "position",List.of(entity.getX(),entity.getY(),entity.getZ()),"alive",entity.isAlive(),
+                "aiDisabled",entity instanceof MobEntity mob && mob.isAiDisabled(),"vehicle",entity.hasVehicle());
+    }
+
     public static Map<String,Object> captureInitialMobTrace(MinecraftServer server,UUID playerId){return capture(server,playerId,false);}
     private static Map<String,Object> capture(MinecraftServer server,UUID playerId){return capture(server,playerId,true);}
     private static Map<String,Object> capture(MinecraftServer server,UUID playerId,boolean includeJournals){
+        return capture(server,playerId,includeJournals,null);
+    }
+    private static Map<String,Object> capture(MinecraftServer server,UUID playerId,boolean includeJournals,
+                                              List<Entity> participants){
         if(!server.isOnThread())throw new IllegalStateException("SERVER_THREAD_REQUIRED");
         ServerPlayerEntity player=server.getPlayerManager().getPlayer(playerId);if(player==null)throw new IllegalStateException("PLAYER_LEFT");
         ServerWorld world=(ServerWorld)player.world;BlockPos center=player.getBlockPos();
@@ -77,7 +167,8 @@ public final class CombatSnapshotCapture {
         }
         // Widen terrain only: do not enroll unrelated actors from the halo.
         Box bounds=new Box(center.getX()-12,Math.max(0,center.getY()-4),center.getZ()-12,center.getX()+13,Math.min(256,center.getY()+9),center.getZ()+13);
-        List<Entity> entities=new ArrayList<>(world.getEntities(Entity.class,bounds,e->e instanceof LivingEntity || e instanceof ProjectileEntity));
+        List<Entity> entities=new ArrayList<>(participants==null
+                ?world.getEntities(Entity.class,bounds,e->e instanceof LivingEntity || e instanceof ProjectileEntity):participants);
         if(entities.stream().noneMatch(e->e==player))entities.add(player);
         entities.sort((a,b)->a.getUuid().compareTo(b.getUuid()));Map<String,Object> roots=new TreeMap<>();List<Object> actors=new ArrayList<>();List<String> mobIds=new ArrayList<>();int mobs=0;
         for(Entity entity:entities){

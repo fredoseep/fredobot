@@ -3,6 +3,7 @@ package com.fredoseep.combat.sandbox;
 import static com.fredoseep.combat.sandbox.CombatRuntimeGraph.map;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -41,34 +42,59 @@ public final class CombatScriptedTrial {
         return predict(journal,defaultScript());
     }
     public static Map<String,Object> predict(Map<String,Object> checkpoint,List<Double> inputs)throws Exception{
-        return runFromCheckpoint(checkpoint,inputs,null);
+        return runFromCheckpoint(checkpoint,inputs,null,null,null);
     }
+    static Map<String,Object> predictSample(Map<String,Object> checkpoint,List<Double> inputs,long sampleSeed)throws Exception{
+        return runFromCheckpoint(checkpoint,inputs,null,sampleSeed,null);
+    }
+
+    static Map<String,Object> predictApproachSample(Map<String,Object> checkpoint,long sampleSeed,boolean reactive)throws Exception{
+        return runFromCheckpoint(checkpoint,Collections.nCopies(CombatDodgeSweep.HORIZON_TICKS,0.0),null,sampleSeed,new CombatReactiveDodge(reactive));
+    }
+
+    static Map<String,Object> predictOrbitSample(Map<String,Object> checkpoint,long sampleSeed)throws Exception{
+        return runFromCheckpoint(checkpoint,Collections.nCopies(CombatDodgeSweep.HORIZON_TICKS,0.0),null,sampleSeed,new CombatReactiveDodge(true,true));
+    }
+
+    static Map<String,Object> predictOrbitCounterSample(Map<String,Object> checkpoint,long sampleSeed)throws Exception{
+        return runFromCheckpoint(checkpoint,Collections.nCopies(CombatDodgeSweep.HORIZON_TICKS,0.0),null,sampleSeed,new CombatReactiveDodge(true,true,true));
+    }
+
+    static Map<String,Object> predictBranchSample(Map<String,Object> checkpoint,long sampleSeed,CombatDodgeBranch branch)throws Exception{
+        return runFromCheckpoint(checkpoint,Collections.nCopies(CombatDodgeSweep.HORIZON_TICKS,0.0),null,sampleSeed,new CombatReactiveDodge(branch));
+    }
+
+    static Map<String,Object> predictObjectiveSample(Map<String,Object> checkpoint,long seed,CombatObjectiveRoutes.Walking walking)throws Exception{
+        return runFromCheckpoint(checkpoint,Collections.nCopies(CombatDodgeSweep.HORIZON_TICKS,0.0),null,seed,new CombatReactiveDodge(walking));
+    }
+
     static Map<String,Object> replayObservedLaunchInputs(Map<String,Object> checkpoint,CombatObservedLaunchReplay.Plan replay)throws Exception{
-        return runFromCheckpoint(checkpoint,defaultScript(),Objects.requireNonNull(replay));
+        return runFromCheckpoint(checkpoint,defaultScript(),Objects.requireNonNull(replay),null,null);
     }
     private static Map<String,Object> runFromCheckpoint(Map<String,Object> checkpoint,List<Double> inputs,
-                                                       CombatObservedLaunchReplay.Plan replay)throws Exception{
+                                                       CombatObservedLaunchReplay.Plan replay,Long sampleSeed,CombatReactiveDodge controller)throws Exception{
         if(!Boolean.getBoolean("fredobot.shadow.native"))throw fail("WORKER_REQUIRED");
         List<Double> script=List.copyOf(inputs);
-        if(script.isEmpty() || script.size()>40 || script.stream().anyMatch(v->!Double.isFinite(v) || Math.abs(v)>.5))throw fail("SCRIPT_LIMIT");
+        if(script.isEmpty() || script.size()>(sampleSeed==null?SCRIPT_TICKS:CombatDodgeSweep.HORIZON_TICKS) || script.stream().anyMatch(v->!Double.isFinite(v) || Math.abs(v)>.5))throw fail("SCRIPT_LIMIT");
         // These fields are outside the compressed future frames. Do not expand the observation tape.
         Map<String,Object> initial=map(checkpoint.get("initial")),start=new LinkedHashMap<>();
         for(String key:List.of("playerCapture","initialPlayerState","initialPlayerDamage","initialHandlerState","initialPlayerMetadata","mobs"))start.put(key,Objects.requireNonNull(checkpoint.get(key),key));
         if(checkpoint.containsKey("initialMobTickHead"))
             start.put("initialMobTickHead",Objects.requireNonNull(checkpoint.get("initialMobTickHead")));
         CombatShadowTerrain terrain=CombatShadowTerrain.restore(initial);
+        if(controller!=null && controller.followsObjective())terrain=controller.objectiveWalking().terrain(terrain);
         try(var server=new CombatShadowServerWorld(initial,terrain)){
             CombatObservedMobReplay.prepare(server,initial);
             var context=server.scriptedClientContext(start);
             UUID id=UUID.fromString((String)map(start.get("initialPlayerState")).get("uuid"));
             try(var clientWorld=new CombatShadowServerWorld(initial,terrain);var client=clientWorld.openDuplexClient(context,id)){
-                return server.runScriptedCombat(initial,Map.copyOf(start),script,terrain.bounds(),client.player(),replay);
+                return server.runScriptedCombat(initial,Map.copyOf(start),script,terrain.bounds(),client.player(),replay,sampleSeed,controller);
             }
         }
     }
 
     static Map<String,Object> run(ServerWorld world,CombatSimulationClock clock,Map<String,Object> initial,
-                                  Map<String,Object> start,List<Double> script,int[] bounds,ServerPlayerEntity client,CombatObservedLaunchReplay.Plan replay)throws Exception{
+                                  Map<String,Object> start,List<Double> script,int[] bounds,ServerPlayerEntity client,CombatObservedLaunchReplay.Plan replay,Long sampleSeed,CombatReactiveDodge controller)throws Exception{
         ServerPlayerEntity player=CombatPlayerCombatState.player(world,map(start.get("initialPlayerState")));
         if(client.world==world || !player.isAlive() || player.hasVehicle() || player.isSprinting() || player.isSneaking())throw fail("PLAYER_PROFILE");
         List<SkeletonEntity> mobs=new ArrayList<>();
@@ -91,12 +117,19 @@ public final class CombatScriptedTrial {
         List<Object> trace=new ArrayList<>();
         List<Map<String,Object>> launches=new ArrayList<>(),hitEvents=new ArrayList<>(),arrowFlight=new ArrayList<>(),moveDelivery=new ArrayList<>();
         Map<String,Object> sender=initialSender(client);
+        var initialPosition=client.getPos();
+        double approachYaw=Math.toRadians(client.yaw);
+        List<Map<String,Object>> controls=new ArrayList<>();
+        var timeline=sampleSeed==null?null:new CombatDodgeArrowTimeline();
+        var objective=controller==null?null:controller.objectiveWalking();
+        var branchStarts=new LinkedHashMap<String,Map<String,Object>>();
+        var counter=controller!=null && controller.counterEnabled()?new CombatOrbitCounter():null;
         long startTick=((Number)initial.get("worldTick")).longValue(),startDay=((Number)initial.get("worldTimeOfDay")).longValue();
         long seed=Long.parseUnsignedLong(CombatSnapshotIO.hash(initial).substring(0,16),16);
         var properties=(ServerWorldProperties)world.getLevelProperties();
         var playerTracker=new EntityTrackerEntry(world,player,player.getType().getTrackTickInterval(),player.getType().alwaysUpdateVelocity(),packet->{});
         var arrowTracking=new CombatArrowTrackingClock(world,startTick);
-        try(var births=new CombatScriptedArrowBirths(world,shooters,seed);
+        try(var births=new CombatScriptedArrowBirths(world,shooters,seed,sampleSeed);
             var tap=CombatShadowPlayer.observePackets(player,packet->{
                 if(packet instanceof EntityVelocityUpdateS2CPacket update && update.getId()==player.getEntityId()){
                     var emitted=new VelocityFeedback(world.getTime(),CombatPlayerTrackingState.packed(update));
@@ -104,6 +137,7 @@ public final class CombatScriptedTrial {
                 }
             })){
             for(SkeletonEntity mob:mobs){CombatObservedMobState.restoreInitialScalars(mob,initial);mob.setAiDisabled(false);}
+            if(objective!=null)objective.prepareFixture(player,mobs);
             // The first mob's checkDespawn already ran before the source tickEntity HEAD.
             // Resume only the mob phase of that tick; the player and client start advancing next tick.
             if(mobAtCapture!=null){
@@ -121,9 +155,11 @@ public final class CombatScriptedTrial {
                     world.removeEntity(entity);discarded++;
                 }
                 List<ArrowEntity> before=arrows(world);
-                float health=player.getHealth();
+                float health=player.getHealth(), absorptionStart=player.getAbsorptionAmount();
+                double arrowLoss=0;
                 int hitsBefore=hits,birthsBefore=registeredArrows.size();List<Double> preMobServer,preTravelVelocity;
                 Map<String,Object> hitNetworkTail=Map.of();
+                int incoming=0;
                 try(var scope=clock.enter()){
                     arrowTracking.advanceTo(tick);
                     playerTracker.tick();
@@ -146,7 +182,26 @@ public final class CombatScriptedTrial {
                         latest.firstTravel=Map.of("step",frame+1,"velocity",preTravelVelocity);
                         pending.subList(0,readyPackets).clear();
                     }
-                    client.travel(new Vec3d(script.get(frame),0,0));
+                    var phaseBefore=controller==null?null:controller.phase();
+                    var yawBefore=client.yaw;
+                    var sprintBefore=client.isSprinting();
+                    if(controller==null)client.travel(new Vec3d(script.get(frame),0,0));
+                    else{
+                        var decision=controller.orbitPreferred()?controller.chooseOrbit(client,player.getBoundingBox(),mobs,before,frame):
+                                controller.choose(client,before,script.size()-frame);
+                        incoming=decision.arrows();
+                        controls.add(Map.of("step",frame+1,"tick",tick,"existingArrows",decision.arrows(),"input",vec(decision.input()),
+                                "sprinting",client.isSprinting(),"phase",controller.phase()==null?"LEGACY":controller.phase().name()));
+                        if(controller.branched() && controller.phase()!=null && controller.phase()!=phaseBefore){
+                            String phase=controller.phase().name();
+                            branchStarts.computeIfAbsent(phase,key->Map.of("tick",tick,"prefixHash",
+                                    CombatSnapshotIO.hash(Map.of("trace",trace,"priorControls",controls.subList(0,controls.size()-1),
+                                            "clientPosition",vec(client.getPos()),"clientVelocity",preTravelVelocity,
+                                            "yaw",yawBefore,"sprinting",sprintBefore))));
+                        }
+                        if(timeline!=null)timeline.observe(tick,decision,client.yaw,client.isSprinting());
+                        client.travel(decision.input());
+                    }
                     var result=CombatClientPacketPolicy.step(sender,CombatClientPacketPolicy.input(CombatPlayerMotionState.motion(client),false,false));
                     sender=map(result.get("state"));
                     for(Object packet:(List<?>)result.get("packets")){
@@ -154,8 +209,16 @@ public final class CombatScriptedTrial {
                         player.networkHandler.onPlayerMove(CombatDuplexReplay.movementPacket(move));movementPackets++;
                         if(move.containsKey("position"))moveDelivery.add(Map.of("step",frame+1,"tick",tick,"position",move.get("position")));
                     }
-                    ready(world,player,tickets);world.tickEntity(player);preMobServer=vec(player.getPos());
+                    if(controller!=null && (controller.orbitPreferred() || controller.followsObjective()))player.setSprinting(client.isSprinting());
+                    ready(world,player,tickets);
+                    if(objective!=null)objective.tryPush(player,mobs,tick);
+                    if(counter!=null){
+                        if(controller.branched())counter.prepare(player);
+                        if(controller.canCounter())counter.step(player,mobs,controller.orbitTarget(),!registeredArrows.isEmpty(),incoming,tick);
+                    }
+                    world.tickEntity(player);preMobServer=vec(player.getPos());
                     for(SkeletonEntity mob:mobs)tickMob(world,mob,tickets,bounds,true);
+                    if(objective!=null)objective.recordMovementAfterPush(player,tick);
                     for(ArrowEntity arrow:before)if(!arrow.removed){
                         ready(world,arrow,tickets);float hp=player.getHealth(),absorption=player.getAbsorptionAmount();
                         var from=vec(arrow.getPos());var motion=arrow.getVelocity();var velocity=vec(motion);var box=player.getBoundingBox();
@@ -167,7 +230,12 @@ public final class CombatScriptedTrial {
                         if(accepted || ((Number)sample.get("expandedBoxClearance")).doubleValue()==0)
                             sample.put("damageProbe",damage.report(motion.length(),player.getHealth(),player.getAbsorptionAmount()));
                         arrowFlight.add(Map.of("arrow",arrow.getUuid().toString(),"sample",Map.copyOf(sample),"after",vec(arrow.getPos())));
+                        if(timeline!=null)timeline.arrowTick(arrow.getUuid(),tick,
+                                (double)hp-player.getHealth(),(double)absorption-player.getAbsorptionAmount());
                         if(accepted){
+                            if(objective!=null)arrowLoss+=Math.max(0,(double)hp-player.getHealth())+
+                                    Math.max(0,(double)absorption-player.getAbsorptionAmount());
+                            if(controller!=null)controller.resolve(arrow);
                             hits++;
                             hitEvents.add(Map.of("tick",tick,"arrow",arrow.getUuid().toString()));
                         }
@@ -182,17 +250,24 @@ public final class CombatScriptedTrial {
                 }
                 List<ArrowEntity> current=arrows(world);
                 registerArrows(current,shooters,registeredArrows,arrowTracking,launches,tick,births.count(),replay);
-                trace.add(Map.ofEntries(Map.entry("tick",tick),Map.entry("client",vec(client.getPos())),Map.entry("server",vec(player.getPos())),Map.entry("health",player.getHealth()),
+                var traceRow=Map.<String,Object>ofEntries(Map.entry("tick",tick),Map.entry("client",vec(client.getPos())),Map.entry("server",vec(player.getPos())),Map.entry("health",player.getHealth()),
                         Map.entry("healthDelta",player.getHealth()-health),Map.entry("preMobServer",preMobServer),Map.entry("births",registeredArrows.size()-birthsBefore),
                         Map.entry("hits",hits-hitsBefore),Map.entry("hitNetworkTail",hitNetworkTail),Map.entry("mobs",mobs.stream().map(e->vec(e.getPos())).toList()),Map.entry("preTravelVelocity",preTravelVelocity),
-                        Map.entry("arrows",current.stream().map(a->Map.of("id",a.getUuid().toString(),"position",vec(a.getPos()),"velocity",vec(a.getVelocity()))).toList())));
+                        Map.entry("arrows",current.stream().map(a->Map.of("id",a.getUuid().toString(),"position",vec(a.getPos()),"velocity",vec(a.getVelocity()))).toList()));
+                if(objective!=null){
+                    var detail=new LinkedHashMap<>(traceRow);
+                    detail.put("objectiveLoss",Math.max(arrowLoss,Math.max(0,(double)health-player.getHealth())
+                            + Math.max(0,(double)absorptionStart-player.getAbsorptionAmount())));
+                    traceRow=Map.copyOf(detail);
+                }
+                trace.add(traceRow);
             }
         }finally{
             for(ArrowEntity arrow:arrows(world))world.removeEntity(arrow);
             for(long packed:tickets){ChunkPos chunk=new ChunkPos(packed);world.setChunkForced(chunk.x,chunk.z,false);}
         }
         if(trace.isEmpty())throw fail("EMPTY_TRACE");
-        return Map.ofEntries(Map.entry("schema","fredobot-scripted-combat/1"),Map.entry("schedule","TRACK_OLDER_FEEDBACK_CLIENT_MOVE_SERVER_WORLD_MOBS_EXISTING_ARROWS_NETWORK"),
+        var report=Map.<String,Object>ofEntries(Map.entry("schema","fredobot-scripted-combat/1"),Map.entry("schedule","TRACK_OLDER_FEEDBACK_CLIENT_MOVE_SERVER_WORLD_MOBS_EXISTING_ARROWS_NETWORK"),
                 Map.entry("velocityDeliveryPolicy","NEXT_CLIENT_STEP_AFTER_EMISSION"),
                 Map.entry("initialMobTail",mobAtCapture==null?Map.of():Map.of("tick",startTick,"mobOrder",mobs.stream().map(m->m.getUuid().toString()).toList(),"networkTickAfterMobs",true)),
                 Map.entry("arrowFlight",List.copyOf(arrowFlight)),Map.entry("moveDelivery",List.copyOf(moveDelivery)),
@@ -202,8 +277,22 @@ public final class CombatScriptedTrial {
                 Map.entry("nativeArrowTickCalls",arrowCalls),Map.entry("acceptedArrowHits",hits),Map.entry("boundaryArrowDiscards",discarded),
                 Map.entry("generatedVelocityPackets",feedback.size()),Map.entry("deliveredVelocityPackets",deliveredFeedback),Map.entry("pendingVelocityPackets",pending.size()),
                 Map.entry("velocityFeedback",feedback.stream().map(VelocityFeedback::report).toList()),
-                Map.entry("projectileRandomPolicy","INITIAL_HASH_ORDINAL"),Map.entry("futureObservationInputs",replay==null?0:replay.appliedCount()),Map.entry("interTickStateRestores",0),
+                Map.entry("projectileRandomPolicy",sampleSeed==null?"INITIAL_HASH_ORDINAL":"SAMPLE_SHOOTER_ORDINAL"),Map.entry("futureObservationInputs",replay==null?0:replay.appliedCount()),Map.entry("interTickStateRestores",0),
                 Map.entry("actualFutureCompared",false),Map.entry("fullWorldTick",false),Map.entry("finalHealth",player.getHealth()));
+        if(sampleSeed==null)return report;
+        var sampled=new LinkedHashMap<>(report);
+        var displacement=client.getPos().subtract(initialPosition);
+        sampled.put("forwardProgress",-displacement.x*Math.sin(approachYaw)+displacement.z*Math.cos(approachYaw));
+        sampled.put("arrowTimeline",timeline.report(launches));
+        if(controller!=null)sampled.put("chosenControls",List.copyOf(controls));
+        sampled.put("phaseStarts",Map.copyOf(branchStarts));
+        if(objective!=null){
+            sampled.put("objectivePushAttempts",objective.attempts());
+            sampled.put("objectivePassageTrace",objective.passageTrace());
+            sampled.put("objectiveCorridorTrace",objective.corridorTrace());
+        }
+        if(counter!=null && (!controller.branched() || controller.counterPlan()))sampled.put("meleeCounter",counter.report());
+        return Map.copyOf(sampled);
     }
 
     private static final class VelocityFeedback{

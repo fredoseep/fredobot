@@ -16,17 +16,24 @@ public abstract class MixinTestTitleScreen extends Screen {
 
     @Inject(method = "init", at = @At("TAIL"))
     private void fredobot$addWorldTestButton(CallbackInfo callback) {
-        ButtonWidget button = new ButtonWidget(8, height - 32, 156, 20,
+        int testWidth = Math.min(156, (width - 24) / 3);
+        int testY = height - 32;
+        ButtonWidget button = new ButtonWidget(8, testY, testWidth, 20,
                 new LiteralText(CreativeWorldTestRunner.isActive() ? "停止自动测试" : "地狱测试"),
                 pressed -> {
                     if (CreativeWorldTestRunner.isActive()) CreativeWorldTestRunner.command("/fredotest stop");
                     else CreativeWorldTestRunner.start("nether", 1, null);
                 });
         addButton(button);
-        addButton(new ButtonWidget(8, height - 56, 156, 20,
-                new LiteralText("战斗沙箱（Shift：5轮）"), pressed -> {
+        addButton(new ButtonWidget(16 + 2 * testWidth, testY, testWidth, 20,
+                new LiteralText("测试：骷髅堵路"), pressed -> {
                     if (CreativeWorldTestRunner.isActive()) CreativeWorldTestRunner.command("/fredotest stop");
-                    else CreativeWorldTestRunner.start("combat_snapshot", Screen.hasShiftDown() ? 5 : 1, null);
+                    else CreativeWorldTestRunner.start(Screen.hasShiftDown() ? "combat_route_shadow" : "combat_route_clear", 1, null);
+                }));
+        addButton(new ButtonWidget(12 + testWidth, testY, testWidth, 20,
+                new LiteralText("沙箱：路线与击退"), pressed -> {
+                    if (CreativeWorldTestRunner.isActive()) CreativeWorldTestRunner.command("/fredotest stop");
+                    else CreativeWorldTestRunner.start("combat_route", 1, null);
                 }));
     }
 }

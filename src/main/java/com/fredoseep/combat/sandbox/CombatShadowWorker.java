@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Comparator;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -30,8 +31,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * A worker can validate multiple snapshots sequentially; timeout/failure closes it permanently. */
 public final class CombatShadowWorker implements AutoCloseable {
     public static final int NATIVE_REQUEST_TIMEOUT_SECONDS=120;
+    public static final int DODGE_REQUEST_TIMEOUT_SECONDS=600;
     private final Path runDirectory;
     private final Map<String,Object> nativeLaunch;
+    private final boolean dodgeProcess;
     private final ExecutorService io=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"fredobot-shadow-io");t.setDaemon(true);return t;});
     private final AtomicBoolean busy=new AtomicBoolean();
     private Process process;
@@ -39,19 +42,48 @@ public final class CombatShadowWorker implements AutoCloseable {
     private Path replyFile;
     private volatile boolean closed;
     public CombatShadowWorker(Path runDirectory){this(runDirectory,null);}
-    public CombatShadowWorker(Path runDirectory,Map<String,Object> nativeLaunch){this.runDirectory=runDirectory.toAbsolutePath();this.nativeLaunch=nativeLaunch;}
+    public CombatShadowWorker(Path runDirectory,Map<String,Object> nativeLaunch){this(runDirectory,nativeLaunch,false);}
+    private CombatShadowWorker(Path runDirectory,Map<String,Object> nativeLaunch,boolean dodgeProcess){
+        this.runDirectory=runDirectory.toAbsolutePath();this.nativeLaunch=nativeLaunch;this.dodgeProcess=dodgeProcess;
+    }
+    public static CombatShadowWorker forDodgeSweep(Path runDirectory,Map<String,Object> nativeLaunch){
+        return new CombatShadowWorker(runDirectory,Objects.requireNonNull(nativeLaunch),true);
+    }
     public CompletableFuture<Map<String,Object>> analyze(Map<String,Object> snapshot){
+        return request(snapshot,false,null);
+    }
+    public CompletableFuture<Map<String,Object>> dodgeSweep(Map<String,Object> snapshot){
+        if(!dodgeProcess)return CompletableFuture.failedFuture(new IOException("DODGE_SWEEP_REQUIRES_DEDICATED_WORKER"));
+        return request(snapshot,true,null);
+    }
+    /** Accepts task coordinates and complete, ordered waypoint candidates from a path planner. */
+    public CompletableFuture<Map<String,Object>> objectiveRoutes(Map<String,Object> snapshot,CombatObjectiveRoutes.Request routes){
+        return request(snapshot,true,Objects.requireNonNull(routes).encode());
+    }
+
+    private CompletableFuture<Map<String,Object>> request(Map<String,Object> snapshot,boolean dodgeSweep,Map<String,Object> routes){
+        if(dodgeSweep!=dodgeProcess)return CompletableFuture.failedFuture(new IOException("SHADOW_WRONG_WORKER_ROLE"));
         if(closed)return CompletableFuture.failedFuture(new IOException("SHADOW_CLOSED"));
         if(!busy.compareAndSet(false,true))return CompletableFuture.failedFuture(new IOException("SHADOW_BUSY"));
-        String requestId=UUID.randomUUID().toString();long started=System.nanoTime();int timeoutSeconds=nativeLaunch==null?8:NATIVE_REQUEST_TIMEOUT_SECONDS;
+        String requestId=UUID.randomUUID().toString();long started=System.nanoTime();int timeoutSeconds=dodgeProcess?DODGE_REQUEST_TIMEOUT_SECONDS:nativeLaunch==null?8:NATIVE_REQUEST_TIMEOUT_SECONDS;
         CompletableFuture<Map<String,Object>> work;
         try{work=CompletableFuture.supplyAsync(()->{
             try{
-                Process worker=ensureStarted();String id=requestId,hash=CombatSnapshotIO.hash(snapshot);
-                Map<String,Object> request=new LinkedHashMap<>(Map.of("protocol",1,"operation","ANALYZE","id",id,"snapshot",snapshot,"expectedHash",hash));
-                if(nativeLaunch!=null)request.put("nativeLaunch",nativeLaunch);
-                CombatSandboxWire.write(worker.getOutputStream(),request);
-                Map<String,Object> reply=nativeLaunch==null?CombatSandboxWire.read(worker.getInputStream()):awaitNativeReply(worker);verify(reply,id,hash,snapshot,worker.pid());return reply;
+                String hash=CombatSnapshotIO.hash(snapshot);
+                if(routes!=null){
+                    Files.deleteIfExists(runDirectory.resolve("logs/fredobot-sandbox").resolve(logName()));
+                    Process worker=ensureStarted();
+                    var reply=exchange(worker,snapshot,requestId,hash,null,routes);
+                    verifyWorkerReply(reply,requestId,hash,worker.pid(),"SHADOW_OBJECTIVE_ROUTES_COMPLETE");
+                    verifyObjectiveRoutes(reply,snapshot,routes);
+                    recycleDodgeWorker(worker);
+                    return reply;
+                }
+                if(dodgeSweep)return runDodgeBatches(snapshot,requestId,hash);
+                Process worker=ensureStarted();
+                var reply=exchange(worker,snapshot,requestId,hash,null,null);
+                verify(reply,requestId,hash,snapshot,worker.pid());
+                return reply;
             }catch(Exception error){if(nativeLaunch!=null && error instanceof IOException)throw new CompletionException(nativeIoFailure(requestId,error));throw new CompletionException(error);}
         },io);}catch(RuntimeException error){busy.set(false);return CompletableFuture.failedFuture(error);}
         return work.orTimeout(timeoutSeconds,TimeUnit.SECONDS).handle((result,error)->{
@@ -60,12 +92,66 @@ public final class CombatShadowWorker implements AutoCloseable {
             throw new CompletionException(cause);
         }).whenComplete((result,error)->{if(error!=null)close();busy.set(false);});
     }
+    private Map<String,Object> exchange(Process worker,Map<String,Object> snapshot,String id,String hash,Long seed,Map<String,Object> routes)throws Exception{
+        Map<String,Object> request=new LinkedHashMap<>(Map.of("protocol",1,"operation","ANALYZE","id",id,"snapshot",snapshot,"expectedHash",hash));
+        if(nativeLaunch!=null)request.put("nativeLaunch",nativeLaunch);
+        if(seed!=null){
+            request.put("dodgeSweepOnly",true);
+            request.put("dodgeSweepSeed",seed);
+        }
+        if(routes!=null)request.put("objectiveRoutes",routes);
+        CombatSandboxWire.write(worker.getOutputStream(),request);
+        return nativeLaunch==null?CombatSandboxWire.read(worker.getInputStream()):awaitNativeReply(worker);
+    }
+
+    private Map<String,Object> runDodgeBatches(Map<String,Object> snapshot,String id,String hash)throws Exception{
+        Path logs=runDirectory.resolve("logs/fredobot-sandbox");
+        Files.createDirectories(logs);
+        Files.deleteIfExists(logs.resolve(logName()));
+        var reports=new ArrayList<Map<String,Object>>();
+        var workerPids=new ArrayList<Long>();
+        Map<String,Object> last=Map.of();
+        for(long seed:CombatDodgeSweep.sampleSeeds()){
+            Process worker=ensureStarted();
+            last=exchange(worker,snapshot,id,hash,seed,null);
+            verifyDodgeSweep(last,id,hash,snapshot,worker.pid(),seed);
+            reports.add(castMap(last.get("dodgeSweepReport")));
+            workerPids.add(worker.pid());
+            recycleDodgeWorker(worker);
+        }
+        var sweep=CombatDodgeSweep.mergeSeedReports(reports);
+        var reply=new LinkedHashMap<>(last);
+        reply.put("workerPids",List.copyOf(workerPids));
+        reply.put("dodgeSweepReport",sweep);
+        reply.put("dodgeSweepReportHash",CombatSnapshotIO.hash(sweep));
+        verifyDodgeSweepReport(reply,snapshot);
+        return Map.copyOf(reply);
+    }
+
+    /** Wait for the current heap to disappear before starting the next one, off the game thread. */
+    private void recycleDodgeWorker(Process worker)throws InterruptedException,IOException{
+        worker.destroyForcibly();
+        worker.waitFor();
+        Path root;
+        synchronized(this){
+            if(closed)throw new IOException("SHADOW_CLOSED");
+            root=ownedWorldRoot;
+            process=null;
+            ownedWorldRoot=null;
+            replyFile=null;
+        }
+        if(root!=null)cleanOwnedWorldRoot(root);
+    }
+
     /** Read at most 32 KiB, and never attribute a previous request's stage to this timeout. */
     private IOException timeoutFailure(String requestId,int budgetSeconds,long started){
         return new IOException("SHADOW_WORKER_TIMEOUT budgetSeconds="+budgetSeconds+" elapsedMs="+TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started)+" "+requestPhase(requestId));
     }
+    private String logName(){
+        return dodgeProcess?"native-dodge-worker-latest.log":nativeLaunch==null?"worker-latest.log":"native-worker-latest.log";
+    }
     private String requestPhase(String requestId){
-        Path log=runDirectory.resolve("logs/fredobot-sandbox/"+(nativeLaunch==null?"worker-latest.log":"native-worker-latest.log"));String last="NO_STAGE_FOR_CURRENT_REQUEST";
+        Path log=runDirectory.resolve("logs/fredobot-sandbox").resolve(logName());String last="NO_STAGE_FOR_CURRENT_REQUEST";
         try(RandomAccessFile file=new RandomAccessFile(log.toFile(),"r")){
             int count=(int)Math.min(file.length(),32768);byte[] bytes=new byte[count];file.seek(file.length()-count);file.readFully(bytes);
             for(String line:new String(bytes,StandardCharsets.UTF_8).split("\\R"))if(line.contains("[FredoShadowPhase]") && line.contains("id="+requestId+" "))last=line.substring(line.indexOf("[FredoShadowPhase]"));
@@ -85,7 +171,7 @@ public final class CombatShadowWorker implements AutoCloseable {
             for(Object entry:extra){if(!(entry instanceof String path) || !Files.exists(Path.of(path)))throw new IOException("NATIVE_CLASSPATH_INVALID");if(!locations.contains(path))locations.add(path);}
         }
         Path logs=runDirectory.resolve("logs/fredobot-sandbox");Files.createDirectories(logs);
-        List<String> command=new ArrayList<>(List.of(executable.toString(),nativeLaunch==null?"-Xmx256m":"-Xmx768m","-XX:+ExitOnOutOfMemoryError"));
+        List<String> command=new ArrayList<>(List.of(executable.toString(),dodgeProcess?"-Xmx1536m":nativeLaunch==null?"-Xmx256m":"-Xmx768m","-XX:+ExitOnOutOfMemoryError"));
         Path working=runDirectory;
         if(nativeLaunch!=null){
             working=runDirectory.resolve("fredobot-sandbox/native-runtime");Files.createDirectories(working);
@@ -93,7 +179,7 @@ public final class CombatShadowWorker implements AutoCloseable {
             // Change only this worker; do not modify the game's launch configuration.
             command.add("-XX:+UnlockExperimentalVMOptions");command.add("-XX:-UseJVMCICompiler");
             command.add("-XX:-CreateCoredumpOnCrash");
-            Path fatalLog=logs.resolve("native-jvm-error.log");Files.deleteIfExists(fatalLog);
+            Path fatalLog=logs.resolve(dodgeProcess?"dodge-jvm-error.log":"native-jvm-error.log");Files.deleteIfExists(fatalLog);
             command.add("-XX:ErrorFile="+fatalLog);
 
             Path worldRoots=working.resolve("worlds");Files.createDirectories(worldRoots);ownedWorldRoot=Files.createTempDirectory(worldRoots,"worker-");
@@ -112,7 +198,9 @@ public final class CombatShadowWorker implements AutoCloseable {
         ProcessBuilder builder=new ProcessBuilder(command);
         // Ignore inherited JVM injection options; native bootstrap will need an explicit launch manifest.
         builder.environment().remove("JAVA_TOOL_OPTIONS");builder.environment().remove("JDK_JAVA_OPTIONS");builder.environment().remove("_JAVA_OPTIONS");
-        if(nativeLaunch!=null)builder.redirectErrorStream(true).redirectOutput(logs.resolve("native-worker-latest.log").toFile());
+        if(nativeLaunch!=null)builder.redirectErrorStream(true).redirectOutput(dodgeProcess
+                ?ProcessBuilder.Redirect.appendTo(logs.resolve(logName()).toFile())
+                :ProcessBuilder.Redirect.to(logs.resolve(logName()).toFile()));
         else builder.redirectError(logs.resolve("worker-latest.log").toFile());
         builder.directory(working.toFile());process=builder.start();return process;
     }
@@ -129,10 +217,137 @@ public final class CombatShadowWorker implements AutoCloseable {
     private IOException nativeIoFailure(String id,Exception cause){
         String exit=process==null?"NOT_STARTED":process.isAlive()?"RUNNING":Integer.toString(process.exitValue());
         String phase=requestPhase(id);
-        Path log=runDirectory.resolve("logs/fredobot-sandbox/native-worker-latest.log");String tail="";
+        Path log=runDirectory.resolve("logs/fredobot-sandbox").resolve(logName());String tail="";
         try(RandomAccessFile file=new RandomAccessFile(log.toFile(),"r")){int length=(int)Math.min(4096,file.length());byte[] bytes=new byte[length];file.seek(file.length()-length);file.readFully(bytes);tail=new String(bytes,StandardCharsets.UTF_8).replace('\n',' ').replace('\r',' ');}catch(IOException ignored){}
         return new IOException("SHADOW_NATIVE_IO_ERROR request="+id+" exitCode="+exit+" cause={"+cause+"} diagnostics={"+phase+"} logTail={"+tail+"}",cause);
     }
+    private void verifyDodgeSweep(Map<String,Object> reply,String id,String hash,Map<String,Object> snapshot,long pid,long seed)throws IOException{
+        verifyWorkerReply(reply,id,hash,pid,"SHADOW_DODGE_SWEEP_COMPLETE");
+        verifyDodgeSweepReport(reply,snapshot,List.of(seed));
+    }
+
+    private void verifyWorkerReply(Map<String,Object> reply,String id,String hash,long pid,String status)throws IOException{
+        if(!(reply.get("protocol") instanceof Number version) || version.intValue()!=1 || !id.equals(reply.get("id"))
+                || !status.equals(reply.get("status")) || !hash.equals(reply.get("snapshotHash"))
+                || !(reply.get("workerPid") instanceof Number workerPid) || workerPid.longValue()!=pid || pid==ProcessHandle.current().pid()
+                || !CombatSnapshotIO.hash(castMap(nativeLaunch.get("expected"))).equals(reply.get("nativeFingerprintHash")))
+            throw new IOException("SHADOW_WORKER_RESPONSE expected="+status+" "+reply.get("error"));
+    }
+
+    public static void verifyObjectiveRoutes(Map<String,Object> reply,Map<String,Object> snapshot,Map<String,Object> request)throws IOException{
+        var report=castMap(reply.get("objectiveRouteReport"));
+        var initial=castMap(castMap(snapshot.get("observedMobTrace")).get("initial"));
+        if(!CombatObjectiveRoutes.SCHEMA.equals(report.get("schema")) || !"PASSAGE_ONLY".equals(report.get("attackPolicy"))
+                || !Objects.equals(request.get("profile"),report.get("profile"))
+                || !CombatSnapshotIO.hash(report).equals(reply.get("objectiveRouteReportHash"))
+                || !CombatSnapshotIO.hash(initial).equals(report.get("initialHash"))
+                || !CombatSnapshotIO.hash(request).equals(report.get("requestHash")))
+            throw new IOException("OBJECTIVE_ROUTE_REPORT_IDENTITY");
+        var cases=CombatObjectiveRoutes.trialCases(CombatObjectiveRoutes.Request.decode(request));
+        var seeds=CombatDodgeSweep.sampleSeeds();
+        if(!(report.get("candidates") instanceof List<?> rows) || rows.size()!=cases.size()
+                || !seeds.equals(report.get("sharedSampleSeeds"))
+                || !isInteger(report.get("horizonTicks"),CombatDodgeSweep.HORIZON_TICKS))throw new IOException("OBJECTIVE_ROUTE_COVERAGE");
+        List<Map<String,Object>> checked=new ArrayList<>();
+        for(int i=0;i<rows.size();i++){
+            var row=castMap(rows.get(i));
+            var trialCase=cases.get(i);
+            String route=trialCase.route().id(),mode=trialCase.push().name();
+            if(!route.equals(row.get("route")) || !mode.equals(row.get("push"))
+                    || !(row.get("samples") instanceof List<?> samples) || samples.size()!=seeds.size())
+                throw new IOException("OBJECTIVE_ROUTE_COVERAGE "+route+"/"+mode);
+            List<Map<String,Object>> decoded=new ArrayList<>();
+            for(int j=0;j<samples.size();j++){
+                var sample=castMap(samples.get(j));
+                if(!isInteger(sample.get("seed"),seeds.get(j)))throw new IOException("OBJECTIVE_ROUTE_SEED");
+                if(!(sample.get("loss") instanceof Number loss) || !Double.isFinite(loss.doubleValue()) || loss.doubleValue()<0
+                        || !(sample.get("pushAttempts") instanceof List<?> attempts) || attempts.size()>4
+                        || ("NONE".equals(mode) && !attempts.isEmpty()))throw new IOException("OBJECTIVE_ROUTE_SAMPLE");
+                if(!List.of("ARRIVED","DIED","NOT_REACHED_IN_WINDOW").contains(sample.get("status")))
+                    throw new IOException("OBJECTIVE_ROUTE_SAMPLE_STATUS");
+                long step=integer(sample,"arrivalStep");
+                if("ARRIVED".equals(sample.get("status"))?(step<1 || step>CombatDodgeSweep.HORIZON_TICKS):step!=-1)
+                    throw new IOException("OBJECTIVE_ROUTE_INVALID_ARRIVAL");
+                for(Object attempt:attempts){
+                    var push=castMap(attempt);
+                    if(!(push.get("horizontalImpulse") instanceof Number impulse) || !Double.isFinite(impulse.doubleValue()) || impulse.doubleValue()<0
+                            || !(push.get("targetTravelThisTick") instanceof List<?> travel) || travel.size()!=3)
+                        throw new IOException("OBJECTIVE_ROUTE_PUSH_DATA");
+                }
+                decoded.add(sample);
+            }
+            var scored=CombatObjectiveRoutes.candidate(route,mode,decoded);
+            if(!CombatSnapshotIO.hash(scored).equals(CombatSnapshotIO.hash(row)))throw new IOException("OBJECTIVE_ROUTE_SCORE");
+            checked.add(scored);
+        }
+        var best=CombatObjectiveRoutes.select(checked);
+        if(!best.getOrDefault("route","").equals(report.get("selectedRoute"))
+                || !best.getOrDefault("push","").equals(report.get("selectedPush"))
+                || !(best.isEmpty()?"NO_VIABLE_ROUTE_IN_WINDOW":"ROUTE_SELECTED").equals(report.get("status")))
+            throw new IOException("OBJECTIVE_ROUTE_RANKING");
+    }
+
+    /** Validate the decoded payload; process identity and snapshot ownership are checked separately. */
+    public static void verifyDodgeSweepReport(Map<String,Object> reply,Map<String,Object> snapshot)throws IOException{
+        verifyDodgeSweepReport(reply,snapshot,CombatDodgeSweep.sampleSeeds());
+    }
+
+    private static void verifyDodgeSweepReport(Map<String,Object> reply,Map<String,Object> snapshot,List<Long> seeds)throws IOException{
+        var sweep=castMap(reply.get("dodgeSweepReport"));
+        var checkpoint=castMap(snapshot.get("observedMobTrace"));
+        if(!CombatDodgeSweep.REPORT_SCHEMA.equals(sweep.get("schema")))
+            throw dodgeMismatch("schema="+sweep.get("schema"));
+        if(!CombatSnapshotIO.hash(sweep).equals(reply.get("dodgeSweepReportHash")))throw dodgeMismatch("report hash");
+        if(!CombatSnapshotIO.hash(castMap(checkpoint.get("initial"))).equals(sweep.get("initialHash")))
+            throw dodgeMismatch("initial snapshot hash");
+        if(!isInteger(sweep.get("futureObservationInputs"),0))throw dodgeMismatch("future observation inputs");
+        if(!isInteger(sweep.get("horizonTicks"),CombatDodgeSweep.HORIZON_TICKS))throw dodgeMismatch("horizon");
+
+        if(!isInteger(sweep.get("samplesPerAction"),seeds.size())
+                || !(sweep.get("sharedSampleSeeds") instanceof List<?> shared) || shared.size()!=seeds.size())
+            throw dodgeMismatch("seed count");
+        for(int n=0;n<seeds.size();n++)if(!isInteger(shared.get(n),seeds.get(n)))throw dodgeMismatch("shared seed at "+n);
+
+        var expected=CombatDodgeSweep.actionPolicies();
+        var branchPlans=CombatDodgeSweep.branchPlans();
+        if(!(sweep.get("candidates") instanceof List<?> candidates) || candidates.size()!=expected.size())
+            throw dodgeMismatch("candidate count: expected "+expected.size()+", got "+
+                    (sweep.get("candidates") instanceof List<?> rows?rows.size():"no list"));
+        var seen=new HashSet<String>();
+        for(Object raw:candidates){
+            var row=castMap(raw);
+            if(!(row.get("action") instanceof String name) || !expected.containsKey(name)
+                    || !expected.get(name).equals(row.get("inputPolicy")) || !seen.add(name))
+                throw dodgeMismatch("unexpected or repeated candidate: "+row.get("action"));
+            if(!branchPlans.get(name).equals(row.get("branchPlan")))throw dodgeMismatch("branch plan "+name);
+            if(!(row.get("samples") instanceof List<?> samples) || samples.size()!=seeds.size())
+                throw dodgeMismatch("sample count for "+name);
+            for(int n=0;n<seeds.size();n++){
+                var sample=castMap(samples.get(n));
+                if(!isInteger(sample.get("seed"),seeds.get(n)))throw dodgeMismatch("sample seed for "+name+" at "+n);
+                if(!(sample.get("arrowTimeline") instanceof List<?> arrows)
+                        || !isInteger(sample.get("arrowBirths"),arrows.size()))
+                    throw dodgeMismatch("arrow timeline coverage for "+name+" at "+n);
+                long hits=0;
+                for(Object entry:arrows){
+                    if(!(castMap(entry).get("acceptedHits") instanceof List<?> arrowHits))
+                        throw dodgeMismatch("missing per-arrow hit list for "+name+" at "+n);
+                    hits+=arrowHits.size();
+                }
+                if(!isInteger(sample.get("acceptedHits"),hits))
+                    throw dodgeMismatch("arrow hit coverage for "+name+" at "+n);
+            }
+        }
+    }
+
+    private static boolean isInteger(Object value,long expected){
+        return (value instanceof Integer || value instanceof Long) && ((Number)value).longValue()==expected;
+    }
+
+    private static IOException dodgeMismatch(String details){
+        return new IOException("DODGE_SWEEP_REPORT_MISMATCH: "+details);
+    }
+
     private void verify(Map<String,Object> reply,String id,String hash,Map<String,Object> snapshot,long pid)throws IOException{
         if(!(reply.get("protocol") instanceof Number protocol) || protocol.longValue()!=1 || !id.equals(reply.get("id")))throw new IOException("SHADOW_RESPONSE_MISMATCH");
         if(!(nativeLaunch==null?"WORKER_SNAPSHOT_VALIDATED":"SHADOW_OBSERVED_MOB_SEQUENCE_VALIDATED").equals(reply.get("status")))throw new IOException("SHADOW_WORKER_ERROR "+reply.get("error"));
@@ -297,6 +512,11 @@ public final class CombatShadowWorker implements AutoCloseable {
     private static void cleanOwnedWorldRoot(Path root){
         try{if(Files.exists(root))try(var paths=Files.walk(root)){for(Path path:paths.sorted(Comparator.reverseOrder()).toList())Files.deleteIfExists(path);}}
         catch(Exception error){System.err.println("[FredoShadow] owned world cleanup failed: "+error);}
+    }
+    /** Request termination now; callers may await actual OS process exit without blocking the game. */
+    public synchronized CompletableFuture<Void> closeAndAwaitExit(){
+        close();
+        return process==null?CompletableFuture.completedFuture(null):process.onExit().thenAccept(ignored->{});
     }
     @Override public synchronized void close(){
         if(closed)return;closed=true;
