@@ -72,6 +72,8 @@ public final class FusionSearch {
         default boolean checkpointSafe(){
             MotionState s=state();return !water() && s.grounded() && Math.hypot(s.vx(),s.vz())<=.035 && Math.abs(s.vy())<=.1;
         }
+        /** Cumulative movement cost carried by each simulated branch. */
+        default double contactCost(){return 0;}
         Object contextKey(); // pose, fluid/input history, edits, inventory, durability
         default MotionInput control(MotionInput proposed,LocalGroundSearch.Goal goal){return proposed;}
         MotionState step(MotionInput input);
@@ -375,7 +377,7 @@ public final class FusionSearch {
                     frames.add(new MotionPlan.Frame(input,after));
                     if(reached(agent))break;
                 }
-                double g=parent.g()+frames.size();
+                double g=parent.g()+frames.size()+agent.contactCost()-parent.agent().contactCost();
                 offer(new Node(agent,parent,new Leg(new MotionPlan("fusion-motion",initial,frames,.20,.15),null),g,g+priority(agent)));
             }else{
                 int index=cursor++-candidates.size();
@@ -387,7 +389,7 @@ public final class FusionSearch {
                     Interaction edit=parent.agent().prepare(edits.get(index));
                     operation("SIMULATE_EDIT");Agent next=parent.agent().apply(edit);
                     if(edits.get(index).kind().equals("GOAL_CONNECTION_REQUEST"))goalConnectionCandidates++;
-                    double g=parent.g()+edit.ticks()+edit.price();
+                    double g=parent.g()+edit.ticks()+edit.price()+next.contactCost()-parent.agent().contactCost();
                     // A bounded preference for a verified local connection; real tick/price g is unchanged.
                     double preference=edit instanceof Program p?(p.escape()?Math.min(96,32+p.editTicks()*.9):Math.min(32,p.editTicks()*.75)):0;
                     Node successor=new Node(next,parent,new Leg(null,edit),g,g+priority(next)-preference);
@@ -622,11 +624,11 @@ public final class FusionSearch {
                 input=agent.control(input,goal);MotionState after=agent.step(input);simulated++;frames.add(new MotionPlan.Frame(input,after));
                 stable=agent.checkpointSafe()?stable+1:0;
                 if(reached(agent)){
-                    checkpointBrakeReason="FINAL_GOAL_REACHED";double g=previewNode.g()+frames.size();incumbent=new Node(agent,previewNode,
+                    checkpointBrakeReason="FINAL_GOAL_REACHED";double g=previewNode.g()+frames.size()+agent.contactCost()-previewNode.agent().contactCost();incumbent=new Node(agent,previewNode,
                             new Leg(new MotionPlan("fusion-stop",initial,frames,.2,.15),null),g,g);return;
                 }
                 if(stable>=4){
-                    checkpointBrakeReason="SAFE_STOP";double g=previewNode.g()+frames.size();considerCheckpoint(new Node(agent,previewNode,
+                    checkpointBrakeReason="SAFE_STOP";double g=previewNode.g()+frames.size()+agent.contactCost()-previewNode.agent().contactCost();considerCheckpoint(new Node(agent,previewNode,
                             new Leg(new MotionPlan("fusion-stop",initial,frames,.2,.15),null),g,g+priority(agent)),distance(after));return;
                 }
             }

@@ -10,6 +10,9 @@ import com.fredoseep.motion.FusionGuidance;
 import com.fredoseep.motion.LocalGroundSearch;
 import com.fredoseep.motion.MotionPlan;
 import com.fredoseep.motion.GroundSteering;
+import com.fredoseep.motion.RouteBlockerGeometry;
+import com.fredoseep.combat.RouteBodyPolicy;
+import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.entity.EntityPose;
 import com.fredoseep.motion.MotionInput;
 import com.fredoseep.motion.MotionState;
@@ -37,6 +40,7 @@ import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
+import java.util.UUID;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RayTraceContext;
@@ -65,6 +69,10 @@ public final class FusionAgent implements FusionSearch.Agent {
     private final World world;
     private final Set<BlockPos> blacklist;
     private final GroundAgent agent;
+    private final Box blocker,blockerMargin;
+    private final UUID modeledBlocker;
+    private final List<Box> softBodies;
+    private double contactCost;
     private final Map<BlockPos,BlockState> edits;
     private final Map<Item,Integer> spent;
     private final Map<Integer,Integer> wear;
@@ -73,8 +81,13 @@ public final class FusionAgent implements FusionSearch.Agent {
     private boolean waterSampled;private FusionGuidance.Water sampledWater;
     private final Map<String,Integer> editSkips=new HashMap<>();
     private String breakRejection="UNKNOWN";
-    public FusionAgent(MinecraftClient c,Set<BlockPos> blacklist){
-        client=c;world=c.world;this.blacklist=Set.copyOf(blacklist);edits=Map.of();spent=Map.of();wear=Map.of();
+    public FusionAgent(MinecraftClient c,Set<BlockPos> blacklist){this(c,blacklist,null,null);}
+    FusionAgent(MinecraftClient c,Set<BlockPos> blacklist,UUID modeledBlocker,Box blocker){
+        this.modeledBlocker=modeledBlocker;this.blocker=blocker;blockerMargin=blocker==null?null:blocker.expand(.55,0,.55);
+        client=c;world=c.world;
+        softBodies=world.getEntities(HostileEntity.class,c.player.getBoundingBox().expand(16,8,16),
+                mob->mob.isAlive() && RouteBodyPolicy.softContact(mob)).stream().map(HostileEntity::getBoundingBox).toList();
+        this.blacklist=Set.copyOf(blacklist);edits=Map.of();spent=Map.of();wear=Map.of();
         var counts=InventoryHelper.countAvailableBuildingBlocks(c.player);
         buildingQuota=counts.bridgingBlocks;pillaringQuota=counts.pillaringBlocks;
         agent=FusionWorld.in(world,edits,()->new GroundAgent(c,c.player));
@@ -84,6 +97,8 @@ public final class FusionAgent implements FusionSearch.Agent {
         this(from,edits,spent,wear,false);
     }
     private FusionAgent(FusionAgent from,Map<BlockPos,BlockState> edits,Map<Item,Integer> spent,Map<Integer,Integer> wear,boolean freshRoot){
+        softBodies=from.softBodies;contactCost=from.contactCost;
+        modeledBlocker=from.modeledBlocker;blocker=from.blocker;blockerMargin=from.blockerMargin;
         client=from.client;world=from.world;blacklist=from.blacklist;this.edits=Map.copyOf(edits);
         this.spent=Map.copyOf(spent);this.wear=Map.copyOf(wear);buildingQuota=from.buildingQuota;pillaringQuota=from.pillaringQuota;
         agent=FusionWorld.in(world,this.edits,from.agent::copy);
@@ -92,6 +107,7 @@ public final class FusionAgent implements FusionSearch.Agent {
     }
     public FusionAgent copy(){return new FusionAgent(this,edits,spent,wear);}
     public FusionAgent freshSearchRoot(){return new FusionAgent(this,edits,spent,wear,true);}
+    @Override public double contactCost(){return contactCost;}
     public MotionState state(){return agent.state();}
     public boolean water(){return agent.isTouchingWater() || agent.isSwimming();}
     public boolean climbing(){return agent.isClimbing();}
@@ -153,12 +169,21 @@ public final class FusionAgent implements FusionSearch.Agent {
         return stepWithAirGuard(input,Integer.MIN_VALUE);
     }
     private MotionState stepWithAirGuard(MotionInput input,int reserve){return FusionWorld.in(world,edits,()->{
-        MotionState s=agent.step(input);waterSampled=false;sampledWater=null;
+        Box before=blocker==null && softBodies.isEmpty()?null:agent.getBoundingBox();
+        MotionState s=agent.step(input,modeledBlocker);waterSampled=false;sampledWater=null;
+        if(before!=null){
+            var delta=agent.getBoundingBox().getCenter().subtract(before.getCenter());
+            if(blocker!=null && !RouteBlockerGeometry.permits(before,delta,blocker,blockerMargin))
+                throw new IllegalArgumentException("FUSION_ENTITY_CLEARANCE");
+            for(Box soft:softBodies){
+                if(RouteBlockerGeometry.intersects(before,delta,soft)){contactCost+=.35;break;}
+            }
+        }
         if(blacklist.contains(agent.getBlockPos()))throw new IllegalArgumentException("BLACKLISTED_CELL");
         if(agent.getAir()<reserve)throw new IllegalArgumentException("AIR_RESERVE");
         return s;
     });}
-    public List<Edit> interactions(){return singleEdits(2);}
+    public List<Edit> interactions(){return blocker==null?singleEdits(2):List.of();}
     private List<Edit> singleEdits(int reachColumns){return FusionWorld.in(world,edits,()->{
         List<Edit> result=new ArrayList<>();MotionState s=state();editSkips.clear();
         if(!miningStance() || edits.size()>=8 || !PlannerSettings.DEFAULT.allowWorldEdits){
@@ -228,7 +253,7 @@ public final class FusionAgent implements FusionSearch.Agent {
     }
     @Override public List<? extends FusionSearch.Interaction> interactions(LocalGroundSearch.Goal goal){
         List<Edit> singles=interactions();
-        if(!miningStance() || !PlannerSettings.DEFAULT.allowWorldEdits || edits.size()>=8)return singles;
+        if(blocker!=null || !miningStance() || !PlannerSettings.DEFAULT.allowWorldEdits || edits.size()>=8)return singles;
         return FusionWorld.in(world,edits,()->{
             List<FusionSearch.Interaction> result=new ArrayList<>();BlockPos feet=agent.getBlockPos();
             if(!water() && Double.isFinite(localEscapeHeight) && state().y()<localEscapeHeight-.2

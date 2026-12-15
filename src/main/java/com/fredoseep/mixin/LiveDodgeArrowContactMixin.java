@@ -1,6 +1,7 @@
 package com.fredoseep.mixin;
 
 import com.fredoseep.testing.combat.LiveDodgeScenario;
+import com.fredoseep.testing.FusionArrowTimingProbe;
 import net.minecraft.entity.projectile.PersistentProjectileEntity;
 import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.hit.BlockHitResult;
@@ -13,7 +14,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class LiveDodgeArrowContactMixin {
     @Inject(method="onEntityHit(Lnet/minecraft/util/hit/EntityHitResult;)V",at=@At("HEAD"))
     private void fredobot$observeFirstArrowContact(EntityHitResult hit,CallbackInfo ci){
-        LiveDodgeScenario.observedContact((PersistentProjectileEntity)(Object)this,hit.getEntity());
+        var arrow=(PersistentProjectileEntity)(Object)this;
+        FusionArrowTimingProbe.contact(arrow,hit.getEntity());
+        LiveDodgeScenario.observedContact(arrow,hit.getEntity());
     }
 
     @Inject(method="onBlockHit(Lnet/minecraft/util/hit/BlockHitResult;)V",at=@At("HEAD"))

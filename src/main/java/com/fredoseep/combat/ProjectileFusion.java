@@ -63,8 +63,11 @@ public final class ProjectileFusion {
         tracks=tracks.stream().filter(t->t.entity()!=e).toList();
         predictions=predictions.stream().filter(p->p.track().entity()!=e).toList();
     }
+    static boolean arrowInGround(PersistentProjectileEntity arrow){
+        return ((MotionProjectileAccess)(Object)arrow).fredobot$isInGround();
+    }
     public static boolean flying(Entity e){
-        return e.isAlive() && !contacted.containsKey(e) && (!(e instanceof PersistentProjectileEntity) || !((MotionProjectileAccess)(Object)e).fredobot$isInGround());
+        return e.isAlive() && !contacted.containsKey(e) && (!(e instanceof PersistentProjectileEntity arrow) || !arrowInGround(arrow));
     }
     /** Terrain ACK/placement changed within the same player tick. */
     public static void invalidateTerrain(){age=-1;}
@@ -132,12 +135,22 @@ public final class ProjectileFusion {
         return new Risk(hits,first);
     }
     public static double hit(Track track,List<Box> boxes){
+        return hit(track,boxes,false);
+    }
+    /** Route guard uses the same tick-order geometry as the search for observed shots. */
+    public static double hitForRoute(Track track,List<Box> boxes){
+        return hit(track,boxes,true);
+    }
+    private static double hit(Track track,List<Box> boxes,boolean route){
         boolean leftOwner=track.entity().getOwner()==null || !track.entity().getOwner().getBoundingBox().expand(1).contains(track.segments().isEmpty()?new Vec3d(0,0,0):track.segments().get(0).from());
         for(Segment s:track.segments()){
+            if(route && s.tick()>=boxes.size()-1)break;
             Box before=boxes.get(Math.min(s.tick(),boxes.size()-1)),after=boxes.get(Math.min(s.tick()+1,boxes.size()-1));
             if(!leftOwner){leftOwner=!boxes.get(0).expand(1).contains(s.from());if(!leftOwner)continue;}
             // Segment may already be clipped by another collision: use that fraction for body interpolation.
-            double f=ArrowTrajectory.movingHit(point(s.from()),point(s.to()),body(before),body(interpolate(before,after,s.endFraction())),ENTITY_HIT_MARGIN);
+            double f=route
+                    ?ArrowTickCollision.firstRouteHit(s.from(),s.to(),before,after,0)
+                    :ArrowTrajectory.movingHit(point(s.from()),point(s.to()),body(before),body(interpolate(before,after,s.endFraction())),ENTITY_HIT_MARGIN);
             if(Double.isFinite(f))return s.tick()+f*s.endFraction();
             if(s.terminal() && splashDanger(track,s.to(),after))return s.tick()+s.endFraction();
         }

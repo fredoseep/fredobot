@@ -18,6 +18,7 @@ import com.fredoseep.motion.sim.FusionRuntime;
 import com.fredoseep.motion.sim.FusionSafety;
 import com.fredoseep.motion.sim.GroundSafety;
 import com.fredoseep.logging.GlobalStateLogger;
+import com.fredoseep.testing.CreativeWorldTestRunner;
 import com.fredoseep.algorithm.SimplePathfinder;
 import com.fredoseep.algorithm.planning.AsyncPlanner;
 import com.fredoseep.algorithm.planning.PlannerDebug;
@@ -579,6 +580,12 @@ public class PathExecutor implements IBotModule {
                 GlobalStateLogger.logCustomEvent("fusion_boat_route_failed",Map.of("goal",destination.toShortString(),"reason",reason+": "+failureReason[0]));
                 reportFailure(client);stop();return;
             }
+            if(failureReason[0].startsWith("FUSION_ENTITY_")){
+                Map<String,Object> blocked=Map.of("goal",destination.toShortString(),"reason",failureReason[0]);
+                GlobalStateLogger.logCustomEvent("entity_route_blocked",blocked);
+                CreativeWorldTestRunner.productionFusionEvent("entity_route_blocked",blocked);
+                reportFailure(client);stop();return;
+            }
             if(shortLogRoute && FusionRuntime.enabled()){
                 GlobalStateLogger.logCustomEvent(shortLeafRoute?"leaf_pickup_failed":"log_approach_failed",Map.of("goal",destination.toShortString(),"reason",reason+": "+failureReason[0]));
                 reportFailure(client);stop();return;
@@ -596,8 +603,9 @@ public class PathExecutor implements IBotModule {
         request[0].start(unsupported.isEmpty(),unsupported);
     }
     private void logRouteBackend(String backend,String reason,BlockPos goal){
-        GlobalStateLogger.logCustomEvent("route_backend_selected",Map.of("backend",backend,"reason",reason,
-                "goal",goal.toShortString(),"generation",calculationGeneration));
+        Map<String,Object> data=Map.of("backend",backend,"reason",reason,"goal",goal.toShortString(),"generation",calculationGeneration);
+        GlobalStateLogger.logCustomEvent("route_backend_selected",data);
+        CreativeWorldTestRunner.productionFusionEvent("route_backend_selected",data);
     }
 
     /** A live clearance rejection cannot immediately regenerate the same unsafe shortcut. */

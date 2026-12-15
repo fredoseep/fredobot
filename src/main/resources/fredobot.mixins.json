@@ -5,6 +5,7 @@
   "mixins": [
     "ExampleMixin",
     "CombatMobReadAccess",
+    "RouteMeleeGoalReadAccess",
     "CombatArrowLaunchReadProbe",
     "CombatScriptedArrowBirthMixin",
     "CombatArrowStepReadProbe",

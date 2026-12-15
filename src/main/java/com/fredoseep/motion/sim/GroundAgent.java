@@ -14,6 +14,7 @@ import net.minecraft.block.BlockState;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.entity.Entity;
+import java.util.UUID;
 import net.minecraft.entity.EntityPose;
 import net.minecraft.sound.SoundCategory;
 import net.minecraft.sound.SoundEvent;
@@ -77,10 +78,12 @@ public final class GroundAgent extends ClientPlayerEntity implements GroundRoute
     @Override public MotionState state(){return MotionCoordinator.capture(this);}
     @Override public float lookYaw(){return yaw;}
     @Override public boolean horizontalCollision(){return horizontalCollision;}
-    @Override public MotionState step(MotionInput frame) {
+    @Override public MotionState step(MotionInput frame) {return step(frame,null);}
+
+    MotionState step(MotionInput frame,UUID modeledBlocker) {
         boolean fusion=FusionWorld.active();
         if(combatPrediction)FusionSafety.staticArea(world,source,getBoundingBox().stretch(getVelocity()));
-        else if(fusion)FusionSafety.area(world,source,getBoundingBox().stretch(getVelocity()));
+        else if(fusion)FusionSafety.area(world,source,getBoundingBox().stretch(getVelocity()),modeledBlocker);
         else GroundSafety.requireArea(world,source,getBoundingBox().stretch(getVelocity()));
         fallGuard.beforeTick(getY(),isOnGround());
         MinecraftClient client=MinecraftClient.getInstance();
@@ -97,7 +100,7 @@ public final class GroundAgent extends ClientPlayerEntity implements GroundRoute
             if(fusion)setAir(isSubmergedIn(FluidTags.WATER)?getAir()-1:Math.min(getMaxAir(),getAir()+4));
         } finally {client.options.keySprint.setPressed(sprint);}
         if(combatPrediction)FusionSafety.staticArea(world,source,getBoundingBox());
-        else if(fusion)FusionSafety.area(world,source,getBoundingBox());
+        else if(fusion)FusionSafety.area(world,source,getBoundingBox(),modeledBlocker);
         else GroundSafety.requireArea(world,source,getBoundingBox());
         if(abilities.flying || (!fusion && (getPose()!=EntityPose.STANDING || isTouchingWater())) || isInLava())
             throw new IllegalArgumentException("候选动作离开干燥站立姿态：pose="+getPose()+" flying="+abilities.flying);

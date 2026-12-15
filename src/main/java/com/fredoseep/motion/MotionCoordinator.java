@@ -4,6 +4,7 @@ import com.fredoseep.Test;
 import com.fredoseep.mixin.MotionClientAccess;
 import com.fredoseep.motion.sim.GroundMotionExperiments;
 import com.fredoseep.motion.sim.FusionBoatRuntime;
+import com.fredoseep.motion.sim.FusionRuntime;
 import com.fredoseep.motion.sim.RuntimeGroundMotion;
 import com.fredoseep.excutor.BotEngine;
 import com.fredoseep.logging.GlobalStateLogger;
@@ -62,7 +63,8 @@ public final class MotionCoordinator {
         if(!client.isOnThread())throw new IllegalStateException("Motion submission must use the client thread");
         if(!runtime && RuntimeGroundMotion.ownsTask())return false;
         if(ownsControl() || client.world==null || client.player==null || client.getServer()==null
-                || CreativeWorldTestRunner.isActive() || EarlyResetPreflight.blocking(client)
+                || (CreativeWorldTestRunner.isActive() && (!runtime || !FusionRuntime.authorizesWorldTest(plan)))
+                || EarlyResetPreflight.blocking(client)
                 || Test.currentMission!=Test.CurrentTestingMission.IDLE || !supported(client.player)
                 || client.player.isUsingItem())return false;
         sequence=new MotionSequence(plan);MotionDebug.acquire(client.world,plan);world=client.world;player=client.player;callback=onFinished;
@@ -85,7 +87,8 @@ public final class MotionCoordinator {
         RuntimeGroundMotion.watchdog(client);
         MotionDebug.visible(client.world);
         if(!ownsControl())return;
-        if(CreativeWorldTestRunner.isActive() || EarlyResetPreflight.blocking(client)
+        if((CreativeWorldTestRunner.isActive() && !FusionRuntime.authorizesWorldTest(sequence.plan()))
+                || EarlyResetPreflight.blocking(client)
                 || Test.currentMission!=Test.CurrentTestingMission.IDLE){cancel("OTHER_EXCLUSIVE_TASK");return;}
         if(client.world!=world || client.player!=player){cancel("WORLD_OR_PLAYER_CHANGED");return;}
         if(!supported(player)){cancel("UNSUPPORTED_PLAYER_STATE");return;}
@@ -102,6 +105,16 @@ public final class MotionCoordinator {
     public static void beforePlayerTick(ClientPlayerEntity current) {
         MinecraftClient client=MinecraftClient.getInstance();watchdog(client);
         if(!ownsControl() || current!=player || client.currentScreen!=null || client.isPaused())return;
+        FusionRuntime.traceArrowTiming(current,sequence.plan(),sequence.index(),false);
+        var blocker=FusionRuntime.guardMovement(client,sequence.plan(),sequence.index());
+        if(blocker!=FusionRuntime.BlockerDecision.CONTINUE){
+            plannedInput.clear();releaseKeys(client);player.setSprinting(false);
+            if(blocker!=FusionRuntime.BlockerDecision.WAIT){
+                sequence.cancel(blocker==FusionRuntime.BlockerDecision.REPLAN?"ENTITY_BLOCKER_REPLAN":"ENTITY_BLOCKER_SETTLE_TIMEOUT");
+                finish();
+            }
+            return;
+        }
         MotionInput input=sequence.beforeTick(capture(player));
         if(input==null){if(!ownsControl())finish();return;}
         plannedInput.setFrame(input);player.yaw=input.yaw();player.pitch=input.pitch();
@@ -116,6 +129,7 @@ public final class MotionCoordinator {
         MotionState actual=capture(player),expected=sequence.plan().frames().get(sequence.index()).after();
         maxPositionError=Math.max(maxPositionError,expected.positionError(actual));
         maxVelocityError=Math.max(maxVelocityError,expected.velocityError(actual));
+        FusionRuntime.traceArrowTiming(current,sequence.plan(),sequence.index(),true);
         sequence.afterTick(actual);MotionDebug.advance(sequence.index());
         if(!sequence.ownsControl())finish();
     }

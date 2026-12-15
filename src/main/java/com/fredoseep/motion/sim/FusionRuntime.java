@@ -2,8 +2,20 @@ package com.fredoseep.motion.sim;
 
 import com.fredoseep.algorithm.planning.TerrainReadiness;
 import com.fredoseep.Test;
+import com.fredoseep.combat.MobAvoidance;
+import com.fredoseep.combat.MobPrediction;
+import com.fredoseep.combat.ClientThreatGeometry;
+import com.fredoseep.combat.ObservedArrowThreats;
+import com.fredoseep.combat.ProjectileFusion;
+import com.fredoseep.combat.RouteBodyPolicy;
+import com.fredoseep.combat.RouteArrowSample;
+import com.fredoseep.combat.RouteMeleeObservation;
+import com.fredoseep.combat.ThreatAwareFusionAgent;
+import net.minecraft.entity.projectile.PersistentProjectileEntity;
+import com.fredoseep.motion.RouteBlockerGeometry;
 import com.fredoseep.preflight.EarlyResetPreflight;
 import com.fredoseep.testing.CreativeWorldTestRunner;
+import com.fredoseep.testing.FusionArrowTimingProbe;
 import com.fredoseep.excutor.BotEngine;
 import com.fredoseep.logging.GlobalStateLogger;
 import com.fredoseep.motion.FusionSearch;
@@ -21,16 +33,20 @@ import java.util.ArrayList;
 import com.fredoseep.utils.player.InventoryHelper;
 import com.fredoseep.utils.player.WorkbenchApproach;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.UUID;
+import net.minecraft.entity.mob.HostileEntity;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import net.minecraft.client.MinecraftClient;
@@ -51,7 +67,9 @@ import net.minecraft.world.RayTraceContext;
 /** Default land/water/edit planning with verified checkpoints on search-budget exhaustion. */
 public final class FusionRuntime {
     private static boolean enabled=true;
-    private static final int MAX_CONTINUATIONS=16;
+    private static final int MAX_CONTINUATIONS=16,MAX_ENTITY_REPLANS=2;
+    private static final int MAX_ARROW_REPLANS_PER_ARROW=2,MAX_ARROW_REPLANS_PER_ROUTE=6;
+    public enum BlockerDecision{CONTINUE,WAIT,REPLAN,STOP}
     private static final long MAX_JOB_MILLIS=30*60_000L;
     private static final long FALLING_WAIT_MILLIS=3000,FALLING_STABLE_MILLIS=250;
     private static Job job;
@@ -75,6 +93,23 @@ public final class FusionRuntime {
         Input saved;PlannedInput editInput;boolean motionPending;String phase="WAITING_TERRAIN";
         long lastPreview,lastWatchPublication;String summary="";
         long fallingSince,fallingClearSince;String fallingDetail="";
+        UUID observedBlocker,avoidBlocker;
+        int blockedTicks,stableBlockedTicks,entityReplans,unbrokenWait,resumeFrame=-1;
+        boolean brakeOverlap, pendingArrowReplan, avoidObservedArrows, arrowSearch;
+        int arrowReplans, softContactAge=Integer.MIN_VALUE, softReplans;
+        RouteArrowSample arrowTrigger;
+        CompletableFuture<ObservedArrowThreats.PausedArrows> pausedArrows;
+        long arrowSnapshotDeadline;
+        final Map<UUID,Integer> replansByArrow=new HashMap<>();
+        Map<UUID,List<RouteArrowSample>> arrowCoverage=Map.of();
+        final Set<UUID> loggedCoveredArrows=new HashSet<>();
+        UUID softContactWitness;
+        final RouteMeleeObservation melee=new RouteMeleeObservation();
+        boolean avoidMelee, pendingMeleeReplan, meleeSearch;
+        int meleeReplans, meleeAirWait;
+        long meleeSnapshotWait;
+        ThreatAwareFusionAgent.Stats threatStats;
+        List<MobPrediction.Enemy> meleeThreats=List.of(), meleeReplanSnapshot=List.of();
         Job(MinecraftClient c,LocalGroundSearch.Goal g,Set<GroundRouteSearch.Cell> forbidden,BooleanSupplier current,Consumer<RuntimeGroundMotion.Outcome> callback,boolean shortLogTask){
             this.shortLogTask=shortLogTask;world=c.world;player=c.player;goal=g;this.current=current;this.callback=callback;
             segmentStartDistance=distance(player,g);segmentStartY=player.getY();
@@ -88,6 +123,13 @@ public final class FusionRuntime {
     private FusionRuntime(){}
     public static boolean enabled(){return enabled;}
     public static boolean ownsTask(){return job!=null;}
+    private static boolean testOwns(MinecraftClient c,LocalGroundSearch.Goal goal){
+        return CreativeWorldTestRunner.ownsProductionFusion(c.world,goal.x(),goal.y(),goal.z());
+    }
+    public static boolean authorizesWorldTest(MotionPlan plan){
+        Job j=job;
+        return authorizes(plan) && j!=null && testOwns(MinecraftClient.getInstance(),j.goal);
+    }
     public static boolean authorizes(MotionPlan plan){return job!=null && job.authorized==plan && job.current.getAsBoolean();}
     public static String hudStatus(){return job==null?null:"Fusion："+job.phase+" 接续="+job.continuations+job.summary+(job.legs==null?"":" "+job.index+"/"+job.legs.size());}
     /** Render only immutable published counters; hide optimization labels once execution starts. */
@@ -117,8 +159,8 @@ public final class FusionRuntime {
                                 Consumer<RuntimeGroundMotion.Outcome> callback,boolean shortLogTask){
         MinecraftClient c=MinecraftClient.getInstance();
         if(!enabled || !RuntimeGroundMotion.enabled() || job!=null || RuntimeGroundMotion.ownsTask() || MotionCoordinator.ownsControl() || c.world==null || c.player==null || c.getServer()==null
-                || c.currentScreen!=null || !c.isOnThread() || !current.getAsBoolean() || !BotEngine.getInstance().isRunning()
-                || GroundMotionExperiments.pending() || CreativeWorldTestRunner.isActive() || EarlyResetPreflight.blocking(c)
+                || c.currentScreen!=null || !c.isOnThread() || !current.getAsBoolean()
+                || !allowsRouteOwner(c,goal) || GroundMotionExperiments.pending() || EarlyResetPreflight.blocking(c)
                 || Test.currentMission!=Test.CurrentTestingMission.IDLE)return false;
         try{FusionSafety.start(c.player);FusionSafety.goal(c.player,goal);}
         catch(FusionSafety.TransientCollision falling){/* The retained job settles this before pausing or simulating. */}
@@ -126,10 +168,13 @@ public final class FusionRuntime {
         job=new Job(c,goal,blacklist,current,callback,shortLogTask);MotionDebug.begin(c.world,goal);log("fusion_started",job,Map.of("max_known",job.budget.maxKnown(),
                 "search_budget_ms",job.budget.searchMillis(),"job_budget_ms",job.budget.jobMillis()));return true;
     }
+    private static boolean allowsRouteOwner(MinecraftClient c,LocalGroundSearch.Goal goal){
+        return CreativeWorldTestRunner.isActive()?testOwns(c,goal):BotEngine.getInstance().isRunning();
+    }
     public static void watchdog(MinecraftClient c){
         Job j=job;if(j==null)return;
         if(!enabled || !RuntimeGroundMotion.enabled() || c.world!=j.world || c.player!=j.player || !j.player.isAlive() || !j.current.getAsBoolean()
-                || !BotEngine.getInstance().isRunning() || CreativeWorldTestRunner.isActive() || EarlyResetPreflight.blocking(c)
+                || !allowsRouteOwner(c,j.goal) || EarlyResetPreflight.blocking(c)
                 || Test.currentMission!=Test.CurrentTestingMission.IDLE){
             MotionCoordinator.cancel("FUSION_OWNER_CHANGED");return;
         }
@@ -158,6 +203,15 @@ public final class FusionRuntime {
             if(check.timedOut){finish(j,RuntimeGroundMotion.Status.FAILED,"TERRAIN_TIMEOUT");return;}
             if(!check.ready)return;
             if(j.pause==null){
+                if(MobAvoidance.isEnabled()){
+                    j.meleeThreats=sampleMelee(c,j);
+                    if(j.melee.waitingForFirstSample(c)){
+                        long now=System.nanoTime();
+                        if(j.meleeSnapshotWait==0)j.meleeSnapshotWait=now;
+                        if(now-j.meleeSnapshotWait<200_000_000)return;
+                        log("fusion_melee_snapshot_timeout",j,Map.of("wait_ms",200));
+                    }
+                }
                 double dx=j.goal.x()-j.player.getX(),dz=j.goal.z()-j.player.getZ();
                 j.player.yaw=(float)Math.toDegrees(Math.atan2(-dx,dz));
                 j.player.pitch=(float)-Math.toDegrees(Math.atan2(j.goal.y()-j.player.getEyeY(),Math.hypot(dx,dz)));
@@ -168,15 +222,64 @@ public final class FusionRuntime {
             if(j.pauseTime==0){j.pauseTime=System.currentTimeMillis();return;}
             if(System.currentTimeMillis()-j.pauseTime<150)return;
             if(j.search==null){
-                FusionSafety.start(j.player);FusionSafety.goal(j.player,j.goal);
+                ObservedArrowThreats.PausedArrows confirmed=null;
+                if(j.avoidObservedArrows){
+                    if(j.pausedArrows==null){
+                        boolean omitSnapshot=CreativeWorldTestRunner.omitProductionFusionArrowSnapshot(
+                                j.world,j.goal.x(),j.goal.y(),j.goal.z());
+                        j.pausedArrows=omitSnapshot?CompletableFuture.completedFuture(null)
+                                :ObservedArrowThreats.requestPausedArrows(c,j.arrowTrigger);
+                        j.arrowSnapshotDeadline=System.nanoTime()+150_000_000L;
+                    }
+                    if(!j.pausedArrows.isDone() && System.nanoTime()<j.arrowSnapshotDeadline)return;
+                    if(j.pausedArrows.isDone() && !j.pausedArrows.isCompletedExceptionally())
+                        confirmed=j.pausedArrows.getNow(null);
+                }
+                HostileEntity avoid=observedEntity(j);
+                UUID modeled=avoid==null?null:avoid.getUuid();
+                FusionSafety.start(j.player,modeled);FusionSafety.goal(j.player,j.goal,modeled);
                 j.phase="PREPARING_SIMULATOR";publish(j);
                 // Admission can precede a falling-block wait: anchor execution progress to
                 // the actual paused simulation root, not the earlier request position.
                 j.segmentStartY=j.player.getY();j.segmentStartDistance=distance(j.player,j.goal);
                 j.lastSearchStage=1;
                 int first=j.budget.initialKnown(j.segmentStartDistance);
-                j.search=new FusionSearch(new FusionAgent(c,j.blacklist),j.goal,j.budget.searchMillis(),j.shortLogTask?first:j.budget.maxKnown())
-                        .staged(first,!j.shortLogTask,!j.shortLogTask);
+                FusionSearch.Agent searchAgent=new FusionAgent(c,j.blacklist,modeled,avoid==null?null:avoid.getBoundingBox());
+                boolean observeArrows=j.avoidObservedArrows;
+                var routeArrows=observeArrows?ObservedArrowThreats.captureForRoute(c,j.arrowTrigger,confirmed):null;
+                var arrows=routeArrows==null?List.<MobPrediction.Shot>of():routeArrows.shots();
+                j.arrowCoverage=routeArrows==null?Map.of():routeArrows.phases();
+                j.loggedCoveredArrows.clear();
+                j.arrowTrigger=null;
+                String arrowSnapshot=confirmed!=null?"CAPTURED"
+                        :j.pausedArrows!=null && !j.pausedArrows.isDone()?"TIMEOUT":"UNCONFIRMED";
+                j.pausedArrows=null;
+                j.avoidObservedArrows=false;
+                j.arrowSearch=!arrows.isEmpty();
+                if(observeArrows && testOwns(c,j.goal))FusionArrowTimingProbe.searchRoot(j.player,j.arrowReplans,arrows);
+                var sampledMelee=sampleMelee(c,j);
+                var melee=j.avoidMelee && !j.melee.hasFreshSample(c) && MobAvoidance.isEnabled()
+                        ?j.meleeReplanSnapshot.stream().filter(e->MobAvoidance.snapshot().considers(e.id(),e.targetingPlayer())).toList()
+                        :sampledMelee;
+                j.avoidMelee=false;
+                j.meleeReplanSnapshot=List.of();
+                j.meleeSearch=!melee.isEmpty();
+                j.threatStats=j.arrowSearch || j.meleeSearch?new ThreatAwareFusionAgent.Stats():null;
+                if(j.arrowSearch || j.meleeSearch){
+                    searchAgent=new ThreatAwareFusionAgent(searchAgent,melee,arrows,new ClientThreatGeometry(c),
+                            MobAvoidance.snapshot(),j.threatStats);
+                }
+                if(routeArrows!=null)log("fusion_projectile_plan",j,Map.of("phases",arrows.size(),
+                        "sources",arrows.stream().map(a->a.owner().toString()).distinct().toList(),
+                        "entities",routeArrows.phases().keySet().stream().map(UUID::toString).sorted().toList(),
+                        "carried",routeArrows.carried().stream().map(UUID::toString).toList(),
+                        "alternate_trajectory",routeArrows.alternate().stream().map(UUID::toString).toList(),
+                        "server_aligned",routeArrows.serverAligned().stream().map(UUID::toString).toList(),
+                        "server_snapshot",arrowSnapshot,
+                        "root_grounded",j.player.isOnGround(),"root_velocity",j.player.getVelocity().toString()));
+                if(j.meleeSearch)log("fusion_melee_plan",j,Map.of("enemies",melee.stream().map(e->e.id().toString()).toList()));
+                j.search=new FusionSearch(searchAgent,j.goal,j.budget.searchMillis(),j.shortLogTask?first:j.budget.maxKnown())
+                        .staged(first,!j.shortLogTask,!j.shortLogTask && !j.arrowSearch && !j.meleeSearch);
                 log("fusion_search_limits",j,Map.of("distance",j.segmentStartDistance,"states_per_block",FusionBudget.INITIAL_STATES_PER_BLOCK,
                         "first_limit",first,"hard_limit",j.shortLogTask?first:j.budget.maxKnown(),"short_log_task",j.shortLogTask));
                 j.phase="SEARCHING";publish(j);
@@ -192,20 +295,40 @@ public final class FusionRuntime {
             if(System.currentTimeMillis()-j.lastLog>=2000){log("fusion_progress",j,j.search.metrics());j.lastLog=System.currentTimeMillis();}
             if(!j.search.finished())return;
             log("fusion_search_done",j,j.search.metrics());
-            if(j.search.result()==null){finish(j,RuntimeGroundMotion.Status.FAILED,j.search.reason());return;}
+            if(j.meleeSearch)log("fusion_melee_plan_result",j,Map.of(
+                    "melee_rejected",j.threatStats.meleeRejected,"complete",j.search.result()!=null && j.search.result().complete()));
+            if(j.arrowSearch)log("fusion_projectile_plan_result",j,Map.of(
+                    "projectile_rejected",j.threatStats.rangedRejected,"takeoff_penalties",j.threatStats.takeoffPenalties,
+                    "complete",j.search.result()!=null && j.search.result().complete()));
+            if(j.search.result()==null){
+                finish(j,RuntimeGroundMotion.Status.FAILED,
+                        (j.meleeSearch?"FUSION_ENTITY_MELEE_ROUTE_UNAVAILABLE: "
+                                :j.arrowSearch?"FUSION_ENTITY_PROJECTILE_ROUTE_UNAVAILABLE: ":"")+j.search.reason());return;
+            }
             j.partial=!j.search.result().complete();j.endpoint=j.search.result().endpoint();
             j.pitExit=j.search.result().pitExit();j.pitExitRim=j.pitExit?((Number)j.search.metrics().get("escape_height")).doubleValue():Double.NaN;
             j.legs=join(j.search.result().legs());j.phase=j.partial?"EXECUTING_CHECKPOINT":"EXECUTING";
             log("fusion_route_ready",j,Map.of("complete",!j.partial,"endpoint",j.endpoint.toString(),"cost_ticks",j.search.result().cost(),"legs",j.legs.size(),
                     "checkpoint_kind",j.partial?(j.pitExit?"PIT_EXIT":"PROGRESS"):"FINAL_GOAL","actions",j.legs.stream().map(l->l.motion()==null?l.interaction().kind()+" "+((FusionAgent.Edit)l.interaction()).pos().toShortString():"MOTION "+l.motion().frames().size()).toList()));
+            if(j.arrowSearch && testOwns(c,j.goal))FusionArrowTimingProbe.beforeResume(j.player,j.arrowReplans);
             c.openScreen(null);
             if(!j.legs.isEmpty() && j.legs.get(0).motion()!=null)submit(c,j);
         }catch(RuntimeException failure){finish(j,RuntimeGroundMotion.Status.FAILED,"FUSION_ERROR: "+failure);}
     }
+    private static HostileEntity observedEntity(Job j){
+        if(j.avoidBlocker==null)return null;
+        var policy=MobAvoidance.snapshot();
+        if(!policy.enabled() || policy.exemptions().contains(j.avoidBlocker))return null;
+        return j.world.getEntities(HostileEntity.class,j.player.getBoundingBox().expand(5),
+                m->m.isAlive() && !RouteBodyPolicy.softContact(m) && j.avoidBlocker.equals(m.getUuid())).stream().findFirst().orElse(null);
+    }
+
     /** Wait only for actual transient falling-block entities, never ignore them in a simulated route. */
     private static boolean settledStart(MinecraftClient c,Job j){
         long now=System.currentTimeMillis();
-        try{FusionSafety.start(j.player);FusionSafety.goal(j.player,j.goal);}
+        HostileEntity avoid=observedEntity(j);
+        UUID modeled=avoid==null?null:avoid.getUuid();
+        try{FusionSafety.start(j.player,modeled);FusionSafety.goal(j.player,j.goal,modeled);}
         catch(FusionSafety.TransientCollision falling){
             if(j.fallingSince==0){
                 j.fallingSince=now;j.fallingDetail=falling.getMessage();j.phase="WAITING_FALLING_BLOCK";
@@ -238,19 +361,32 @@ public final class FusionRuntime {
         }
         log("fusion_checkpoint_reached",j,Map.of("progress_blocks",progress,"remaining_blocks",remaining,
                 "checkpoint_kind",j.pitExit?"PIT_EXIT":"PROGRESS","height_gain",j.player.getY()-j.segmentStartY));
-        restore(j);j.continuations++;j.segmentStartDistance=remaining;j.segmentStartY=j.player.getY();j.segmentStarted=System.currentTimeMillis();
+        j.continuations++;
+        restartFromCurrent(c,j,"fusion_continuation_started");
+    }
+
+    private static void restartFromCurrent(MinecraftClient c,Job j,String event){
+        restartFromCurrent(c,j,event,Map.of());
+    }
+    private static void restartFromCurrent(MinecraftClient c,Job j,String event,Map<String,?> detail){
+        double remaining=distance(j.player,j.goal);
+        restore(j);j.segmentStartDistance=remaining;j.segmentStartY=j.player.getY();j.segmentStarted=System.currentTimeMillis();
         j.budget=FusionBudget.forDistance(remaining,Runtime.getRuntime().maxMemory());
         j.terrain=new TerrainReadiness(j.player.getBlockPos().getX(),j.player.getBlockPos().getZ(),
                 (int)Math.floor(j.goal.x()),(int)Math.floor(j.goal.z()),4,j.segmentStarted,30_000,500);
         j.search=null;j.legs=null;j.index=0;j.authorized=null;j.motionPending=false;j.partial=false;j.pitExit=false;j.endpoint=null;
         j.editStart=-1;j.lastEditAge=-1;j.pauseTime=0;j.lastLog=0;j.lastPreview=0;j.summary="";j.phase="WAITING_TERRAIN";
-        // Pause immediately at the verified stop: no unowned ticks sinking/drifting while terrain is rechecked.
+        // Request pause immediately; build the simulator from the actual paused state,
+        // including the retained velocity and ground flag if interrupted midair.
         double dx=j.goal.x()-j.player.getX(),dz=j.goal.z()-j.player.getZ();
         j.player.yaw=(float)Math.toDegrees(Math.atan2(-dx,dz));
         j.player.pitch=(float)-Math.toDegrees(Math.atan2(j.goal.y()-j.player.getEyeY(),Math.hypot(dx,dz)));
         j.pause=new GameMenuScreen(false);c.openScreen(j.pause);MotionDebug.begin(j.world,j.goal);
-        log("fusion_continuation_started",j,Map.of("remaining_blocks",remaining,"max_known",j.budget.maxKnown(),
-                "search_budget_ms",j.budget.searchMillis()));
+        Map<String,Object> data=new HashMap<>(detail);
+        data.put("remaining_blocks",remaining);
+        data.put("max_known",j.budget.maxKnown());
+        data.put("search_budget_ms",j.budget.searchMillis());
+        log(event,j,data);
     }
     /** Merge rollouts: no stop/re-aim/handoff at internal search boundaries. */
     private static List<FusionSearch.Leg> join(List<FusionSearch.Leg> legs){
@@ -268,11 +404,264 @@ public final class FusionRuntime {
         if(!frames.isEmpty())result.add(new FusionSearch.Leg(new MotionPlan("fusion-run",initial,frames,.2,.15),null));
         return List.copyOf(result);
     }
+    /** Trace only the first motion leg of a fixture's projectile replan. */
+    public static void traceArrowTiming(ClientPlayerEntity player,MotionPlan plan,int frame,boolean after){
+        Job j=job;
+        if(j!=null && j.player==player && j.authorized==plan && j.index==0 && j.arrowSearch)
+            FusionArrowTimingProbe.playerFrame(player,plan,frame,after);
+    }
+
+    /** Called before the coordinator consumes an input frame. WAIT does not advance the sequence. */
+    public static BlockerDecision guardMovement(MinecraftClient c,MotionPlan plan,int index){
+        Job j=job;
+        if(j==null || j.authorized!=plan || c.player!=j.player || c.world!=j.world
+                || c.getServer()==null || c.getServer().isRemote())return BlockerDecision.CONTINUE;
+        var player=j.player;
+        var policy=MobAvoidance.snapshot();
+        HostileEntity hit=null;
+        var body=player.getBoundingBox();
+        var brake=RouteBlockerGeometry.brakingTail(player.getVelocity());
+        boolean grounded=player.isOnGround();
+        boolean dryMovement=!player.isTouchingWater() && !player.isClimbing()
+                && !player.isFallFlying() && !player.hasVehicle();
+        if(dryMovement){
+            observeSoftContact(j,body,plan,index);
+            var arrowDanger=approachingProjectile(c,j,plan,index,body);
+            if(arrowDanger!=null){
+                j.pendingArrowReplan=true;
+                j.arrowTrigger=arrowDanger.sample();
+                log("fusion_projectile_threat",j,Map.of("entity",arrowDanger.sample().id().toString(),
+                        "impact_in_ticks",arrowDanger.tick(),"frame",index,"arrow_pos",arrowDanger.sample().position().toString(),
+                        "arrow_velocity",arrowDanger.sample().velocity().toString(),"arrow_age",arrowDanger.sample().arrowAge(),
+                        "player_age",arrowDanger.sample().playerAge(),"grounded",grounded));
+                // The detached player can simulate from a falling/rising state.
+                // Unlike a melee blocker, waiting for landing may miss the shot entirely.
+                return BlockerDecision.REPLAN;
+            }
+            if(policy.enabled()){
+                j.meleeThreats=sampleMelee(c,j);
+                if(j.pendingMeleeReplan){
+                    if(grounded)return BlockerDecision.REPLAN;
+                    return ++j.meleeAirWait>=32?BlockerDecision.STOP:BlockerDecision.WAIT;
+                }
+                if(!j.meleeThreats.isEmpty()){
+                    var danger=approachingMelee(c,plan,index,j.meleeThreats,policy);
+                    if(danger!=null){
+                        j.pendingMeleeReplan=true;
+                        j.meleeAirWait=0;
+                        j.meleeReplanSnapshot=j.meleeThreats;
+                        var enemy=j.meleeThreats.stream().filter(e->e.id().equals(danger.enemy())).findFirst().orElseThrow();
+                        log("fusion_melee_threat",j,Map.of("entity",enemy.id().toString(),"tick",danger.tick(),
+                                "reach",Math.sqrt(enemy.meleeReachSquared()),"cooldown",enemy.meleeCooldown(),"grounded",grounded));
+                        return grounded?BlockerDecision.REPLAN:BlockerDecision.WAIT;
+                    }
+                }
+            }else{
+                j.meleeThreats=List.of();
+                j.avoidMelee=false;
+                j.pendingMeleeReplan=false;
+            }
+        }else{
+            j.pendingMeleeReplan=false;
+        }
+        if(dryMovement && policy.enabled()){
+            var nearby=j.world.getEntities(HostileEntity.class,body.expand(8,4,8),
+                    mob->mob.isAlive() && !RouteBodyPolicy.softContact(mob) && !policy.exemptions().contains(mob.getUuid()));
+            MotionState root=index==0?plan.initial():plan.frames().get(index-1).after();
+            Vec3d from=Vec3d.ZERO;
+            boolean first=true;
+            double closest=Double.POSITIVE_INFINITY;
+            int horizon=RouteBlockerGeometry.lookaheadEnd(plan,index,grounded);
+            for(int i=index;i<horizon;i++){
+                var frame=plan.frames().get(i);
+                Vec3d to=new Vec3d(frame.after().x()-root.x(),frame.after().y()-root.y(),frame.after().z()-root.z());
+                Vec3d step=to.subtract(from);
+                Box at=body.offset(from.x,from.y,from.z);
+                for(var mob:nearby){
+                    Box obstacle=mob.getBoundingBox();
+                    // An already-overlapping witness stays active even if inertia
+                    // takes the player past the mob's center during braking.
+                    boolean overlap=first && body.intersects(obstacle);
+                    if(overlap && j.observedBlocker==null && mob.getUuid().equals(j.avoidBlocker)
+                            && RouteBlockerGeometry.permits(body,step,obstacle,obstacle))continue;
+                    var rel=obstacle.getCenter().subtract(at.getCenter());
+                    var buffer=obstacle.expand(.12,0,.12);
+                    // While coasting through a jump the frozen frame no longer describes
+                    // the actual landing position. Keep the same witness until landing.
+                    boolean airborneHold=first && !grounded && mob.getUuid().equals(j.observedBlocker);
+                    boolean inertia=first && grounded && rel.x*brake.x+rel.z*brake.z>1e-9
+                            && RouteBlockerGeometry.intersects(body,brake,buffer);
+                    boolean onRoute=rel.x*step.x+rel.z*step.z>1e-9
+                            && RouteBlockerGeometry.intersects(at,step,buffer);
+                    if(!overlap && !airborneHold && !inertia && !onRoute)continue;
+                    double range=rel.x*rel.x+rel.z*rel.z;
+                    if(range<closest){closest=range;hit=mob;}
+                }
+                if(hit!=null)break;
+                first=false;
+                from=to;
+            }
+        }
+        if(hit==null){
+            if(dryMovement && policy.enabled() && !grounded && j.observedBlocker!=null)
+                return ++j.unbrokenWait>=32?BlockerDecision.STOP:BlockerDecision.WAIT;
+            if(j.resumeFrame!=index)j.resumeFrame=-1;
+            j.unbrokenWait=0;
+            if(j.observedBlocker!=null){
+                log("fusion_entity_clear",j,Map.of("entity",j.observedBlocker.toString(),"wait_ticks",j.blockedTicks));
+                j.observedBlocker=null;j.blockedTicks=0;j.stableBlockedTicks=0;j.resumeFrame=index;
+            }
+            return BlockerDecision.CONTINUE;
+        }
+        UUID id=hit.getUuid();
+        if(!id.equals(j.observedBlocker)){
+            j.observedBlocker=id;j.blockedTicks=0;j.stableBlockedTicks=0;j.resumeFrame=-1;j.brakeOverlap=false;
+            log("fusion_entity_wait",j,Map.of("entity",id.toString(),"at",hit.getPos().toString(),"frame",index,
+                    "overlap",body.intersects(hit.getBoundingBox()),"grounded",grounded,"braking_tail",brake.toString()));
+        }
+        j.brakeOverlap|=body.intersects(hit.getBoundingBox());
+        j.blockedTicks++;j.unbrokenWait++;
+        Vec3d v=player.getVelocity();
+        j.stableBlockedTicks=grounded && Math.hypot(v.x,v.z)<.035?j.stableBlockedTicks+1:0;
+        if(j.blockedTicks>=2 && j.stableBlockedTicks>=3){j.avoidBlocker=id;return BlockerDecision.REPLAN;}
+        return j.unbrokenWait>=32?BlockerDecision.STOP:BlockerDecision.WAIT;
+    }
+
+    private static void observeSoftContact(Job j,Box body,MotionPlan plan,int index){
+        MotionState root=index==0?plan.initial():plan.frames().get(index-1).after();
+        MotionState next=plan.frames().get(index).after();
+        Vec3d delta=new Vec3d(next.x()-root.x(),next.y()-root.y(),next.z()-root.z());
+        for(var mob:j.world.getEntities(HostileEntity.class,body.stretch(delta).expand(.25),
+                e->e.isAlive() && RouteBodyPolicy.softContact(e))){
+            if(!RouteBlockerGeometry.intersects(body,delta,mob.getBoundingBox().expand(.15,0,.15)))continue;
+            if(!mob.getUuid().equals(j.softContactWitness)){
+                log("fusion_soft_body_pass",j,Map.of("entity",mob.getUuid().toString(),"frame",index));
+                j.softContactWitness=mob.getUuid();
+            }
+            j.softContactAge=j.player.age;
+            break;
+        }
+    }
+
+    private static List<MobPrediction.Enemy> sampleMelee(MinecraftClient c,Job j){
+        var policy=MobAvoidance.snapshot();
+        return policy.enabled()?j.melee.sample(c).stream().filter(e->policy.considers(e.id(),e.targetingPlayer())).toList():List.of();
+    }
+
+    private static MobPrediction.Danger approachingMelee(MinecraftClient c,MotionPlan plan,int index,
+                                                        List<MobPrediction.Enemy> enemies,MobAvoidance.Policy policy){
+        MotionState planned=index==0?plan.initial():plan.frames().get(index-1).after();
+        MotionState actual=MotionCoordinator.capture(c.player),before=actual;
+        var state=MobPrediction.start(enemies,policy);
+        var geometry=new ClientThreatGeometry(c);
+        int horizon=Math.max(Math.min(plan.frames().size(),index+8),RouteBlockerGeometry.lookaheadEnd(plan,index,actual.grounded()));
+        for(int i=index;i<horizon;i++){
+            MotionState next=plan.frames().get(i).after();
+            MotionState after=new MotionState(next.x()-planned.x()+actual.x(),next.y()-planned.y()+actual.y(),
+                    next.z()-planned.z()+actual.z(),next.vx(),next.vy(),next.vz(),next.grounded());
+            var advance=MobPrediction.step(state,before,after,geometry);
+            if(advance.danger()!=null)return advance.danger();
+            state=advance.state();before=after;
+        }
+        return null;
+    }
+
+    private record ProjectileDanger(RouteArrowSample sample,double tick){}
+    private static ProjectileDanger approachingProjectile(MinecraftClient c,Job j,MotionPlan plan,int index,Box body){
+        var tracks=ProjectileFusion.tracks(c);
+        if(tracks.isEmpty())return null;
+        MotionState root=index==0?plan.initial():plan.frames().get(index-1).after();
+        List<Box> boxes=new ArrayList<>();boxes.add(body);
+        for(int i=index;i<Math.min(plan.frames().size(),index+8);i++){
+            MotionState next=plan.frames().get(i).after();
+            boxes.add(body.offset(next.x()-root.x(),next.y()-root.y(),next.z()-root.z()));
+        }
+        ProjectileDanger earliest=null;
+        for(var track:tracks){
+            if(!(track.entity() instanceof PersistentProjectileEntity arrow) || arrow.getOwner()==c.player
+                    || arrow.isTouchingWater() || !ProjectileFusion.flying(arrow))continue;
+            double tick=ProjectileFusion.hitForRoute(track,boxes);
+            if(!Double.isFinite(tick))continue;
+            var sample=ObservedArrowThreats.sample(arrow,c.player.age);
+            if(tick>1 && j.index==0 && index<=12 && j.player.getPose().name().equals("STANDING")
+                    && root.positionError(MotionCoordinator.capture(j.player))<=.02
+                    && !track.segments().isEmpty() && track.segments().get(0).from().squaredDistanceTo(sample.position())<=.0001
+                    && routeAlreadyModels(j,sample,index)){
+                if(j.loggedCoveredArrows.add(sample.id()))log("fusion_projectile_already_modeled",j,Map.of(
+                        "entity",sample.id().toString(),"frame",index,"impact_in_ticks",tick));
+                continue;
+            }
+            if(earliest==null || tick<earliest.tick())earliest=new ProjectileDanger(sample,tick);
+        }
+        return earliest;
+    }
+
+    private static boolean routeAlreadyModels(Job j,RouteArrowSample sample,int frame){
+        var phases=j.arrowCoverage.get(sample.id());
+        if(phases==null)return false;
+        // Only suppress a duplicate inside the conservative envelope already checked by search.
+        // The 0.10-block search margin covers position, velocity drift over the 8-frame guard, and player error.
+        return phases.stream().anyMatch(start->start.advance(frame).matches(sample,.025,.004));
+    }
+
+    private static void replanForEntity(MinecraftClient c,Job j,String reason){
+        if(j.entityReplans>=MAX_ENTITY_REPLANS){finish(j,RuntimeGroundMotion.Status.FAILED,"FUSION_ENTITY_REPLAN_LIMIT");return;}
+        j.entityReplans++;
+        var obstacle=j.avoidBlocker;
+        boolean brakeOverlap=j.brakeOverlap;
+        j.brakeOverlap=false;
+        j.observedBlocker=null;j.blockedTicks=0;j.stableBlockedTicks=0;j.unbrokenWait=0;j.resumeFrame=-1;
+        restartFromCurrent(c,j,"fusion_entity_replan");
+        log("fusion_entity_replan_reason",j,Map.of("reason",reason,"count",j.entityReplans,
+                "entity",obstacle==null?"":obstacle.toString(),"brake_overlap",brakeOverlap,"grounded",j.player.isOnGround()));
+    }
+
     private static void submit(MinecraftClient c,Job j){
         j.authorized=j.legs.get(j.index).motion();j.motionPending=true;
         if(!MotionCoordinator.submitForPath(j.authorized,result->{
             if(job!=j)return;j.authorized=null;j.motionPending=false;
+            if("ENTITY_BLOCKER_REPLAN".equals(result.reason())){
+                j.totalFrames+=result.completedFrames();
+                if(j.pendingArrowReplan){
+                    j.pendingArrowReplan=false;
+                    UUID arrow=j.arrowTrigger.id();
+                    int previous=j.replansByArrow.getOrDefault(arrow,0);
+                    if(previous>=MAX_ARROW_REPLANS_PER_ARROW || j.arrowReplans>=MAX_ARROW_REPLANS_PER_ROUTE){
+                        log("fusion_projectile_replan_limit",j,Map.of("entity",arrow.toString(),
+                                "arrow_replans",previous,"route_replans",j.arrowReplans,
+                                "scope",previous>=MAX_ARROW_REPLANS_PER_ARROW?"ARROW":"ROUTE"));
+                        finish(j,RuntimeGroundMotion.Status.FAILED,"FUSION_ENTITY_PROJECTILE_REPLAN_LIMIT");return;
+                    }
+                    j.replansByArrow.put(arrow,previous+1);
+                    j.arrowReplans++;j.avoidObservedArrows=true;
+                    restartFromCurrent(c,j,"fusion_projectile_replan",Map.of("entity",arrow.toString(),
+                            "arrow_replans",previous+1,"route_replans",j.arrowReplans,
+                            "grounded",j.player.isOnGround()));
+                    return;
+                }
+                if(j.pendingMeleeReplan){
+                    j.pendingMeleeReplan=false;
+                    j.avoidMelee=true;
+                    if(j.meleeReplans>=2){finish(j,RuntimeGroundMotion.Status.FAILED,"FUSION_ENTITY_MELEE_REPLAN_LIMIT");return;}
+                    j.meleeReplans++;restartFromCurrent(c,j,"fusion_melee_replan");return;
+                }
+                replanForEntity(c,j,result.reason());return;
+            }
+            if("ENTITY_BLOCKER_SETTLE_TIMEOUT".equals(result.reason())){
+                finish(j,RuntimeGroundMotion.Status.FAILED,
+                        j.pendingMeleeReplan?"FUSION_ENTITY_MELEE_AIR_WAIT_TIMEOUT":"FUSION_ENTITY_SETTLE_TIMEOUT");return;
+            }
+            if("STATE_DIVERGED".equals(result.reason()) && j.resumeFrame==result.completedFrames()){
+                j.totalFrames+=result.completedFrames();j.avoidBlocker=null;replanForEntity(c,j,"ENTITY_CLEARED_PLAN_DRIFT");return;
+            }
+            if("STATE_DIVERGED".equals(result.reason()) && j.softContactWitness!=null
+                    && j.player.age-j.softContactAge<=3 && j.softReplans<2){
+                j.totalFrames+=result.completedFrames();j.softReplans++;
+                j.softContactAge=Integer.MIN_VALUE;
+                restartFromCurrent(c,j,"fusion_soft_body_replan");return;
+            }
             if(result.phase()!=MotionSequence.Phase.COMPLETE){finish(j,RuntimeGroundMotion.Status.FAILED,"MOTION: "+result.reason());return;}
+            j.resumeFrame=-1;
             j.totalFrames+=result.completedFrames();j.index++;
             if(j.partial && j.index>=j.legs.size())continueFromCheckpoint(c,j);
         })){j.motionPending=false;finish(j,RuntimeGroundMotion.Status.FAILED,"SUBMIT_REJECTED");}
@@ -335,6 +724,10 @@ public final class FusionRuntime {
         MinecraftClient c=MinecraftClient.getInstance();if(c.interactionManager!=null)c.interactionManager.cancelBlockBreaking();
         if(status==RuntimeGroundMotion.Status.COMPLETE)MotionDebug.finish(null);else MotionDebug.begin(c.world,null);
         if(j.pause!=null && c.currentScreen==j.pause)c.openScreen(null);
+        if(status==RuntimeGroundMotion.Status.FAILED && !reason.startsWith("FUSION_ENTITY_")){
+            if(j.meleeSearch || j.meleeReplans>0 || j.pendingMeleeReplan)reason="FUSION_ENTITY_MELEE_ROUTE_FAILED: "+reason;
+            else if(j.avoidBlocker!=null)reason="FUSION_ENTITY_DETOUR_FAILED: "+reason;
+        }
         log("fusion_finished",j,Map.of("status",status.name(),"reason",reason));
         j.callback.accept(new RuntimeGroundMotion.Outcome(status,reason,j.totalFrames));
     }
@@ -342,6 +735,7 @@ public final class FusionRuntime {
         Map<String,Object> data=new HashMap<>(extra);data.put("phase",j.phase);data.put("goal",j.goal.toString());
         data.put("continuation",j.continuations);data.put("pos",j.player.getPos().toString());data.put("pose",j.player.getPose().name());data.put("leg",j.index);
         GlobalStateLogger.logCustomEvent(event,data);
+        if(testOwns(MinecraftClient.getInstance(),j.goal))CreativeWorldTestRunner.productionFusionEvent(event,data);
         if(!event.equals("fusion_progress"))LOGGER.info("[Fusion] {} {}",event,data);
         publish(j);
     }

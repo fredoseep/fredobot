@@ -65,6 +65,9 @@ public final class CreativeWorldTestRunner {
     private static final CreativeWorldTestRunner INSTANCE = new CreativeWorldTestRunner();
     private static final Logger LOGGER = LogManager.getLogger("FredoBotTests");
     private static final Gson JSON = new Gson();
+    public static final String FUSION_ARROW_REPLAY = "fusion_arrow_replay";
+    public static final int FUSION_ARROW_REPLAY_ROUNDS = 13;
+    private static final long FUSION_ARROW_FAILURE_SEED = -4287433211412399796L;
     private static final Map<String, Supplier<CreativeWorldScenario>> SCENARIOS = new LinkedHashMap<>();
     static {
         register("treasure", TreasurePredictionScenario::new);
@@ -93,6 +96,8 @@ public final class CreativeWorldTestRunner {
         register("combat_route", () -> new CombatSnapshotScenario(true));
         register("combat_route_shadow", LiveRouteAdvisoryScenario::new);
         register("combat_route_clear", () -> new LiveRouteAdvisoryScenario(true));
+        register("fusion_blocker", ProductionFusionBlockerScenario::new);
+        register(FUSION_ARROW_REPLAY, () -> new ProductionFusionBlockerScenario(true));
         register("combat_live_dodge", LiveDodgeScenario::new);
         register("projectile_fusion", ProjectileFusionScenario::new);
         register("mixed_threats", MixedThreatScenario::new);
@@ -120,6 +125,7 @@ public final class CreativeWorldTestRunner {
     private String runId, worldName;
     private long requestedSeed, deadline, roundFinishedAt;
     private Long firstSeed;
+    private boolean repeatSeed;
     private Random seeds;
     private BufferedWriter report;
     private Path reportPath;
@@ -127,6 +133,25 @@ public final class CreativeWorldTestRunner {
 
     private CreativeWorldTestRunner() {}
     public static boolean isActive() { return INSTANCE.active; }
+
+    public static boolean ownsProductionFusion(ClientWorld world, double x, double y, double z) {
+        return INSTANCE.active && INSTANCE.phase == Phase.RUNNING && INSTANCE.expectedWorld == world
+                && INSTANCE.context != null && !INSTANCE.context.done()
+                && INSTANCE.scenario instanceof ProductionFusionBlockerScenario fixture
+                && fixture.ownsGoal(x, y, z);
+    }
+
+    public static boolean omitProductionFusionArrowSnapshot(ClientWorld world, double x, double y, double z) {
+        return ownsProductionFusion(world, x, y, z)
+                && INSTANCE.scenario instanceof ProductionFusionBlockerScenario fixture
+                && fixture.omitsServerArrowSnapshot();
+    }
+
+    public static void productionFusionEvent(String event, Map<String, ?> data) {
+        if (INSTANCE.active && INSTANCE.phase == Phase.RUNNING
+                && INSTANCE.scenario instanceof ProductionFusionBlockerScenario fixture)
+            fixture.observe(event, data);
+    }
     public static void register(String name, Supplier<CreativeWorldScenario> scenario) { SCENARIOS.put(name, scenario); }
 
     public static void start(String name, int rounds, Long firstSeed) {
@@ -166,11 +191,12 @@ public final class CreativeWorldTestRunner {
             }
             else if (args.length == 2 && args[1].equalsIgnoreCase("status")) say(client, INSTANCE.status());
             else if (args.length >= 2 && args.length <= 4 && SCENARIOS.containsKey(args[1])) {
-                int rounds = args.length >= 3 ? Integer.parseInt(args[2]) : (args[1].equals("nether") || args[1].equals("combat") || args[1].equals("knockback") || args[1].equals("pursuit") || args[1].equals("defense") || args[1].equals("defense_ready") || args[1].equals("threat_defense") || args[1].equals("predictive_defense") || args[1].equals("sidestep_defense") || args[1].equals("terrain_defense") || args[1].equals("escape_defense") || (args[1].equals("combat_snapshot") || args[1].equals("combat_route") || args[1].equals("combat_route_shadow") || args[1].equals("combat_route_clear") || args[1].equals("combat_live_dodge") || args[1].equals("threat_navigation") || args[1].equals("projectile_fusion") || args[1].equals("mixed_threats")) || args[1].equals("block_guard") || args[1].equals("bow_evasion") || args[1].equals("projectile_evasion") || args[1].equals("contact_jump") || args[1].equals("contact_robustness") || args[1].equals("contact_impulse") || args[1].equals("contact_tracking") || args[1].equals("ranged_contact") || args[1].equals("ranged_pursuit") || args[1].equals("tactical_knockback") || args[1].equals("weapon_yaw") || args[1].equals("validated_defense") || args[1].equals("continuation_defense") || args[1].equals("moving_critical") || args[1].equals("critical_pursuit") || args[1].equals("critical")) ? 1 : 10;
+                int rounds = args.length >= 3 ? Integer.parseInt(args[2]) : FUSION_ARROW_REPLAY.equals(args[1])
+                        ? FUSION_ARROW_REPLAY_ROUNDS : (args[1].equals("fusion_blocker") || args[1].equals("nether") || args[1].equals("combat") || args[1].equals("knockback") || args[1].equals("pursuit") || args[1].equals("defense") || args[1].equals("defense_ready") || args[1].equals("threat_defense") || args[1].equals("predictive_defense") || args[1].equals("sidestep_defense") || args[1].equals("terrain_defense") || args[1].equals("escape_defense") || (args[1].equals("combat_snapshot") || args[1].equals("combat_route") || args[1].equals("combat_route_shadow") || args[1].equals("combat_route_clear") || args[1].equals("combat_live_dodge") || args[1].equals("threat_navigation") || args[1].equals("projectile_fusion") || args[1].equals("mixed_threats")) || args[1].equals("block_guard") || args[1].equals("bow_evasion") || args[1].equals("projectile_evasion") || args[1].equals("contact_jump") || args[1].equals("contact_robustness") || args[1].equals("contact_impulse") || args[1].equals("contact_tracking") || args[1].equals("ranged_contact") || args[1].equals("ranged_pursuit") || args[1].equals("tactical_knockback") || args[1].equals("weapon_yaw") || args[1].equals("validated_defense") || args[1].equals("continuation_defense") || args[1].equals("moving_critical") || args[1].equals("critical_pursuit") || args[1].equals("critical")) ? 1 : 10;
                 Long seed = args.length == 4 ? Long.valueOf(args[3]) : null;
                 if(LiveCombatRouteAdvisory.isActive())throw new IllegalArgumentException("请先停止路线旁路评估");
                 INSTANCE.begin(client, args[1], rounds, seed);
-            } else say(client, "用法：/fredotest combat_route [轮数1..10] [seed] | combat_snapshot [轮数1..10] [seed] | combat_live_dodge [轮数1..10] [seed] | threat_navigation [1] [seed] | projectile_fusion [1] [seed] | mixed_threats [1] [seed] | block_guard [1] [seed] | bow_evasion [1] [seed] | projectile_evasion [1] [seed] | contact_jump [1] [seed] | contact_robustness [1] [seed] | contact_impulse [1] [seed] | contact_tracking [1] [seed] | ranged_contact [1] [seed] | ranged_pursuit [1] [seed] | tactical_knockback [1] [seed] | weapon_yaw [1] [seed] | validated_defense [1] [seed] | continuation_defense [1] [seed] | moving_critical [1] [seed] | critical_pursuit [1] [seed] | critical [1] [seed] | escape_defense [1] [seed] | terrain_defense [1] [seed] | sidestep_defense [1] [seed] | predictive_defense [1] [seed] | threat_defense [1] [seed] | defense_ready [1] [seed] | defense [1] [seed] | pursuit [1] [seed] | knockback [1] [seed] | combat [1] [seed] | nether [1] [seed] | treasure [轮数1..1000] [seed] | stop | status");
+            } else say(client, "用法：/fredotest fusion_arrow_replay [轮数1..10] [seed] | combat_route [轮数1..10] [seed] | combat_snapshot [轮数1..10] [seed] | combat_live_dodge [轮数1..10] [seed] | threat_navigation [1] [seed] | projectile_fusion [1] [seed] | mixed_threats [1] [seed] | block_guard [1] [seed] | bow_evasion [1] [seed] | projectile_evasion [1] [seed] | contact_jump [1] [seed] | contact_robustness [1] [seed] | contact_impulse [1] [seed] | contact_tracking [1] [seed] | ranged_contact [1] [seed] | ranged_pursuit [1] [seed] | tactical_knockback [1] [seed] | weapon_yaw [1] [seed] | validated_defense [1] [seed] | continuation_defense [1] [seed] | moving_critical [1] [seed] | critical_pursuit [1] [seed] | critical [1] [seed] | escape_defense [1] [seed] | terrain_defense [1] [seed] | sidestep_defense [1] [seed] | predictive_defense [1] [seed] | threat_defense [1] [seed] | defense_ready [1] [seed] | defense [1] [seed] | pursuit [1] [seed] | knockback [1] [seed] | combat [1] [seed] | nether [1] [seed] | treasure [轮数1..1000] [seed] | stop | status");
         } catch (IllegalArgumentException exception) { say(client, "参数错误：" + exception.getMessage()); }
         return true;
     }
@@ -184,6 +210,10 @@ public final class CreativeWorldTestRunner {
         if (name.equals("nether") && rounds != 1) throw new IllegalArgumentException("地狱测试交接给 Bot，一次只创建一个世界");
         boolean snapshotBatch = name.equals("combat_snapshot") || name.equals("combat_route");
         if ((snapshotBatch || name.equals("combat_route_shadow") || name.equals("combat_route_clear") || name.equals("combat_live_dodge")) && (rounds < 1 || rounds > 10)) throw new IllegalArgumentException("战斗沙箱测试支持 1 至 10 轮");
+        boolean arrowReplay = FUSION_ARROW_REPLAY.equals(name);
+        if (arrowReplay && (rounds < 1 || rounds > FUSION_ARROW_REPLAY_ROUNDS))
+            throw new IllegalArgumentException("Fusion 实箭复测支持 1 至 " + FUSION_ARROW_REPLAY_ROUNDS + " 轮");
+        if (arrowReplay && firstSeed == null) firstSeed = FUSION_ARROW_FAILURE_SEED;
         TestBatch requested = new TestBatch(rounds);
         runId = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")) + "-" + UUID.randomUUID();
         reportPath = client.runDirectory.toPath().resolve("logs/fredobot-tests/" + runId + ".jsonl");
@@ -203,12 +233,14 @@ public final class CreativeWorldTestRunner {
         Fredobot.isTesting = true;
         combatBatchComparison = snapshotBatch ? new CombatBatchComparison() : null;
         batch = requested; factory = selected; this.firstSeed = firstSeed;
+        repeatSeed = arrowReplay;
         flatCombatWorld = name.equals("combat") || name.equals("knockback") || name.equals("pursuit") || name.equals("defense") || name.equals("defense_ready") || name.equals("threat_defense") || name.equals("predictive_defense") || name.equals("sidestep_defense") || name.equals("terrain_defense") || name.equals("escape_defense") || (snapshotBatch || name.equals("combat_route_shadow") || name.equals("combat_route_clear") || name.equals("combat_live_dodge") || name.equals("threat_navigation") || name.equals("projectile_fusion") || name.equals("mixed_threats")) || name.equals("block_guard") || name.equals("bow_evasion") || name.equals("projectile_evasion") || name.equals("contact_jump") || name.equals("contact_robustness") || name.equals("contact_impulse") || name.equals("contact_tracking") || name.equals("ranged_contact") || name.equals("ranged_pursuit") || name.equals("tactical_knockback") || name.equals("weapon_yaw") || name.equals("validated_defense") || name.equals("continuation_defense") || name.equals("moving_critical") || name.equals("critical_pursuit") || name.equals("critical");
         seeds = firstSeed == null ? new Random() : new Random(firstSeed);
         ownedWorlds.clear(); context = null; expectedWorld = null; scenario = null;
         consecutiveErrors = 0;
         active = true; phase = Phase.PREPARE_WORLD;
         event("batch_start", Map.of("test", name, "rounds", rounds, "firstSeed", firstSeed == null ? "random" : firstSeed.toString(),
+                "seedMode", repeatSeed ? "fixed_every_round" : "random_sequence",
                 "worldMode", flatCombatWorld ? "superflat creative setup; survival combat; structures disabled; cheats enabled"
                         : "normal creative; structures enabled; cheats enabled; vanilla datapacks"));
         say(client, "开始 " + name + " 自动测试，共 " + rounds + " 轮；当前世界会保存并退出。");
@@ -239,7 +271,7 @@ public final class CreativeWorldTestRunner {
                 }
                 client.openScreen(new TitleScreen());
                 cleanupWorlds(client, null);
-                requestedSeed = batch.completed() == 0 && firstSeed != null ? firstSeed : seeds.nextLong();
+                requestedSeed = firstSeed != null && (repeatSeed || batch.completed() == 0) ? firstSeed : seeds.nextLong();
                 worldName = "FredoTest-" + runId + "-r" + batch.round();
                 LevelInfo info = new LevelInfo(worldName, GameMode.CREATIVE, false, Difficulty.NORMAL,
                         true, new GameRules(), DataPackSettings.SAFE_MODE);
@@ -381,6 +413,7 @@ public final class CreativeWorldTestRunner {
                 Atum.stopRunning();
                 try { report.close(); } catch (IOException closeFailure) { LOGGER.warn("Closing failed test report failed", closeFailure); }
                 report = null;
+                if (scenario instanceof ProductionFusionBlockerScenario fixture && context != null) fixture.close(context);
                 say(MinecraftClient.getInstance(), "报告写入失败，自动测试已停止：" + reportPath);
             }
         }

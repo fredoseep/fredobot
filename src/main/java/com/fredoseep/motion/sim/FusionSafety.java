@@ -1,15 +1,17 @@
 package com.fredoseep.motion.sim;
 
 import com.fredoseep.motion.LocalGroundSearch;
+import com.fredoseep.combat.RouteBodyPolicy;
 import com.fredoseep.algorithm.planning.PlannerSettings;
 import com.fredoseep.motion.MotionEnvironmentPolicy;
+import java.util.UUID;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.FallingBlock;
 import net.minecraft.block.IceBlock;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.entity.ItemEntity;
-import net.minecraft.entity.ExperienceOrbEntity;
+import net.minecraft.entity.projectile.PersistentProjectileEntity;
 import net.minecraft.entity.FallingBlockEntity;
 import net.minecraft.tag.FluidTags;
 import net.minecraft.util.math.BlockPos;
@@ -24,18 +26,20 @@ public final class FusionSafety {
     public static final class TransientCollision extends IllegalArgumentException {
         public TransientCollision(String detail){super(detail);}
     }
-    public static void start(ClientPlayerEntity p){
+    public static void start(ClientPlayerEntity p){start(p,null);}
+    static void start(ClientPlayerEntity p,UUID modeledBlocker){
         if(!p.isAlive() || p.hasVehicle() || p.isInLava() || p.isFallFlying() || p.isUsingItem()
                 || p.isSpectator() || p.abilities.flying || p.hasNoGravity() || !p.getStatusEffects().isEmpty())
             throw new IllegalArgumentException("融合实验不支持当前玩家状态");
-        area(p.world,p,p.getBoundingBox());
+        area(p.world,p,p.getBoundingBox(),modeledBlocker);
     }
-    public static void goal(ClientPlayerEntity p,LocalGroundSearch.Goal g){
+    public static void goal(ClientPlayerEntity p,LocalGroundSearch.Goal g){goal(p,g,null);}
+    static void goal(ClientPlayerEntity p,LocalGroundSearch.Goal g,UUID modeledBlocker){
         BlockPos pos=new BlockPos(g.x(),g.y(),g.z());
         if(!p.world.getChunkManager().isChunkLoaded(pos.getX()>>4,pos.getZ()>>4))throw new IllegalArgumentException("目标区块未加载");
-        if(p.world.getBlockState(pos).getFluidState().isIn(FluidTags.WATER)){area(p.world,p,new Box(pos));return;}
+        if(p.world.getBlockState(pos).getFluidState().isIn(FluidTags.WATER)){area(p.world,p,new Box(pos),modeledBlocker);return;}
         Box body=new Box(g.x()-.3,g.y(),g.z()-.3,g.x()+.3,g.y()+1.8,g.z()+.3);
-        area(p.world,p,body);
+        area(p.world,p,body,modeledBlocker);
         BlockPos floor=new BlockPos(g.x(),g.y()-.001,g.z());
         BlockState support=p.world.getBlockState(floor);
         if(!Block.isShapeFullCube(support.getCollisionShape(p.world,floor))){
@@ -111,8 +115,11 @@ public final class FusionSafety {
             return "UNSUPPORTED_GRAVITY";
         try{area(w,player,new Box(pos));return null;}catch(IllegalArgumentException unsupported){return "UNMODELLED_ENVIRONMENT";}
     }
-    public static void area(World w,ClientPlayerEntity p,Box box){
-        var entities=w.getEntities(p,box.expand(.2),e->e.isAlive() && !(e instanceof ItemEntity) && !(e instanceof ExperienceOrbEntity));
+    public static void area(World w,ClientPlayerEntity p,Box box){area(w,p,box,null);}
+    static void area(World w,ClientPlayerEntity p,Box box,UUID modeledBlocker){
+        var entities=w.getEntities(p,box.expand(.2),e->e.isAlive() && !(e instanceof ItemEntity) && !RouteBodyPolicy.softContact(e)
+                && !(e instanceof PersistentProjectileEntity)
+                && (modeledBlocker==null || !modeledBlocker.equals(e.getUuid())));
         if(!entities.isEmpty()){
             String detail="融合轨迹有实体碰撞："+entities.stream().limit(3)
                     .map(e->Registry.ENTITY_TYPE.getId(e.getType())+" @ "+e.getBlockPos().toShortString()).toList();
@@ -121,7 +128,7 @@ public final class FusionSafety {
         }
         staticArea(w,p,box);
     }
-    /** Static terrain checks only, for detached combat prediction with separately modelled entities. */
+    /** Terrain-only checks for detached combat prediction; combat models its own actors. */
     public static void staticArea(World w,ClientPlayerEntity p,Box box){
         for(int x=(int)Math.floor(box.minX-.01);x<=(int)Math.floor(box.maxX+.01);x++)
             for(int z=(int)Math.floor(box.minZ-.01);z<=(int)Math.floor(box.maxZ+.01);z++)
